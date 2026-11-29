@@ -239,7 +239,7 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
             clients: s.clients ? (s.clients.clients?.length ?? 0) : null,
             autoClients: s.clients ? (s.clients.auto_clients?.length ?? 0) : null,
             rewrites: s.rewrites?.length ?? null,
-            blockedServices: s.blockedServices?.ids?.length ?? null,
+            blockedServices: s.blockedServices ? (s.blockedServices.ids?.length ?? 0) : null,
           },
         };
       }),

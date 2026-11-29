@@ -53,7 +53,9 @@ export class AdGuardClient {
         return await this.call<AgStats>(`/stats?recent=${DAY_MS}`);
       } catch (err) {
         if (!(err instanceof HttpError && err.status === 400)) throw err;
+        const fallback = await this.call<AgStats>('/stats');
         this.supportsRecent = false;
+        return fallback;
       }
     }
     return this.call<AgStats>('/stats');
@@ -100,16 +102,37 @@ export class AdGuardClient {
     return this.call<AgRewrite[] | null>('/rewrite/list');
   }
 
+  private async blockedServicesGet(): Promise<AgBlockedServices> {
+    const res = await this.call<{ ids?: string[] | null; schedule?: unknown } | null>('/blocked_services/get');
+    return { ids: res?.ids ?? [], schedule: res?.schedule };
+  }
+
+  private async blockedServicesList(): Promise<AgBlockedServices> {
+    return { ids: (await this.call<string[] | null>('/blocked_services/list')) ?? [] };
+  }
+
   async blockedServices(): Promise<AgBlockedServices> {
+    const isMissing = (err: unknown) => err instanceof HttpError && (err.status === 404 || err.status === 405);
     if (this.supportsBlockedServicesGet) {
       try {
-        return await this.call<AgBlockedServices>('/blocked_services/get');
+        return await this.blockedServicesGet();
       } catch (err) {
-        if (!(err instanceof HttpError && (err.status === 404 || err.status === 405))) throw err;
+        if (!isMissing(err)) throw err;
+        // Only switch to the legacy /list endpoint (removed in AdGuard Home v1.0.0) if it actually succeeds,
+        // so a transient 404 during startup/restart cannot permanently poison the client.
+        const fallback = await this.blockedServicesList();
         this.supportsBlockedServicesGet = false;
+        return fallback;
       }
     }
-    return { ids: (await this.call<string[] | null>('/blocked_services/list')) ?? [] };
+    try {
+      return await this.blockedServicesList();
+    } catch (err) {
+      if (!isMissing(err)) throw err;
+      const modern = await this.blockedServicesGet();
+      this.supportsBlockedServicesGet = true;
+      return modern;
+    }
   }
 
   accessList() {

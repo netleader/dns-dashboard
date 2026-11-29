@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.3
 
+- Blocked services no longer stay stuck on "unknown" after an AdGuard Home 1.0.0 restart (the client no longer latches onto the removed `/blocked_services/list` fallback on a transient 404 and normalizes `ids: null`)
 - Invalid numeric environment options (e.g. POLL_INTERVAL=abc) stop the start with a clear error instead of running with NaN
 
 ## 0.1.2

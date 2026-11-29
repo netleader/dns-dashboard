@@ -182,7 +182,26 @@ export class Poller extends EventEmitter<{ update: []; stats: [serverId: string,
         s.rewrites = val(r[6]) ?? s.rewrites ?? undefined;
         s.blockedServices = val(r[7]) ?? s.blockedServices;
         s.access = val(r[8]) ?? s.access;
-        if (r.some((x) => x.status === 'fulfilled')) s.configAt = Date.now();
+        const endpoints = [
+          'dns_info',
+          'filtering',
+          'clients',
+          'safebrowsing',
+          'parental',
+          'safesearch',
+          'rewrites',
+          'blocked_services',
+          'access',
+        ] as const;
+        if (r.some((x) => x.status === 'fulfilled')) {
+          s.configAt = Date.now();
+          for (let i = 0; i < r.length; i++) {
+            const entry = r[i];
+            if (entry.status === 'rejected') {
+              console.warn(`config poll ${s.cfg.id}/${endpoints[i]} failed:`, errorMessage(entry.reason));
+            }
+          }
+        }
       }),
     );
   }
