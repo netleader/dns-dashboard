@@ -146,11 +146,18 @@ export class Poller extends EventEmitter<{ update: []; stats: [serverId: string,
       (err: unknown) => ({ ok: false as const, err }),
     );
     if (api.ok) {
+      const prevVersion = s.status?.version;
       [s.status, s.stats] = api.v;
       s.online = true;
       s.error = undefined;
       s.lastOk = Date.now();
       this.emit('stats', s.cfg.id, s.stats);
+      if (prevVersion && prevVersion !== s.status.version) {
+        s.version = undefined;
+        void this.pollVersion(s, true).then((ok) => {
+          if (ok) this.emit('update');
+        });
+      }
     } else {
       s.online = false;
       s.error = errorMessage(api.err);
@@ -206,16 +213,22 @@ export class Poller extends EventEmitter<{ update: []; stats: [serverId: string,
     );
   }
 
+  private async pollVersion(s: ServerState, recheck = false): Promise<boolean> {
+    const versionAtStart = s.status?.version;
+    try {
+      const info = await s.client.version(recheck);
+      if (versionAtStart && s.status?.version && s.status.version !== versionAtStart) return false;
+      s.version = info;
+      return true;
+    } catch {
+      // Update checks can be disabled or offline; not worth an alert.
+      return false;
+    }
+  }
+
   private async pollVersions() {
-    await Promise.all(
-      this.servers.map(async (s) => {
-        try {
-          s.version = await s.client.version();
-        } catch {
-          // Update checks can be disabled or offline; not worth an alert.
-        }
-      }),
-    );
+    const results = await Promise.all(this.servers.map((s) => this.pollVersion(s)));
+    if (results.some(Boolean)) this.emit('update');
   }
 
   private async pollSync() {

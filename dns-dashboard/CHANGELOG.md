@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.4
+
+- Fix bogus downgrade update indicator (e.g. `v1.0.1 → v1.0.0`) after upgrading AdGuard Home: compare versions semantically instead of checking inequality, and immediately re-check `/control/version.json` when a server's running version changes
+
 ## 0.1.3
 
 - Blocked services no longer stay stuck on "unknown" after an AdGuard Home 1.0.0 restart (the client no longer latches onto the removed `/blocked_services/list` fallback on a transient 404 and normalizes `ids: null`)

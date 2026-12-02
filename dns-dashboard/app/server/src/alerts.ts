@@ -39,11 +39,59 @@ export function isStale(lastUpdated: string | undefined, intervalHours: number, 
   return age > Math.max(2 * intervalHours, 24) * 3600_000;
 }
 
-/** AdGuard reports new_version even when it equals the running one. */
+interface SemVer {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string[];
+}
+
+const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/;
+
+function parseVersion(raw: string): SemVer | null {
+  const m = SEMVER_RE.exec(raw.trim());
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    prerelease: m[4] ? m[4].split('.') : [],
+  };
+}
+
+/** Compares two semver strings (> 0 if a > b, < 0 if a < b, 0 if equal, null if unparseable). */
+export function compareVersions(a: string, b: string): number | null {
+  const va = parseVersion(a);
+  const vb = parseVersion(b);
+  if (!va || !vb) return null;
+  if (va.major !== vb.major) return va.major - vb.major;
+  if (va.minor !== vb.minor) return va.minor - vb.minor;
+  if (va.patch !== vb.patch) return va.patch - vb.patch;
+  const pa = va.prerelease;
+  const pb = vb.prerelease;
+  if (!pa.length && !pb.length) return 0;
+  if (!pa.length) return 1;
+  if (!pb.length) return -1;
+  const len = Math.min(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    if (pa[i] === pb[i]) continue;
+    const na = /^\d+$/.test(pa[i]);
+    const nb = /^\d+$/.test(pb[i]);
+    if (na && nb) return Number(pa[i]) - Number(pb[i]);
+    if (na) return -1;
+    if (nb) return 1;
+    return pa[i] < pb[i] ? -1 : 1;
+  }
+  return pa.length - pb.length;
+}
+
+/** AdGuard reports new_version even when it equals (or trails) the running one. */
 export function updateAvailable(s: ServerState): string | null {
   const v = s.version;
-  if (!v || v.disabled || !v.new_version) return null;
-  return v.new_version !== s.status?.version ? v.new_version : null;
+  const current = s.status?.version;
+  if (!v || v.disabled || !v.new_version || !current) return null;
+  const cmp = compareVersions(v.new_version, current);
+  return cmp !== null && cmp > 0 ? v.new_version : null;
 }
 
 export function computeAlerts(servers: ServerState[], sync: SyncState, drift: DriftReport, now = Date.now()): Alert[] {
