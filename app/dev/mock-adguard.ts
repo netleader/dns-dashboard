@@ -78,11 +78,36 @@ interface MockFilter {
   last_updated?: string;
 }
 
+/** Small fake service catalogue for `blocked_services/all` (generic placeholder icon). */
+const SERVICE_ICON = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7"/></svg>').toString('base64');
+const SERVICES: Array<[id: string, name: string, group: string]> = [
+  ['discord', 'Discord', 'messenger'],
+  ['telegram', 'Telegram', 'messenger'],
+  ['whatsapp', 'WhatsApp', 'messenger'],
+  ['facebook', 'Facebook', 'social_network'],
+  ['instagram', 'Instagram', 'social_network'],
+  ['reddit', 'Reddit', 'social_network'],
+  ['tiktok', 'TikTok', 'social_network'],
+  ['netflix', 'Netflix', 'streaming'],
+  ['twitch', 'Twitch', 'streaming'],
+  ['youtube', 'YouTube', 'streaming'],
+  ['epic_games', 'Epic Games', 'gaming'],
+  ['roblox', 'Roblox', 'gaming'],
+  ['steam', 'Steam', 'gaming'],
+  ['amazon', 'Amazon', 'shopping'],
+  ['ebay', 'eBay', 'shopping'],
+];
+const SERVICE_GROUPS = [...new Set(SERVICES.map(([, , g]) => g))].sort();
+
 class MockAdGuard {
   entries: Entry[] = [];
   protectionEnabled = true;
   pausedUntil = 0;
   userRules = ['||tracker.example^', '@@||s.youtube.com^$important', '! Eigene Regeln'];
+  blockedServices: { ids: string[]; schedule: Record<string, unknown> } = {
+    ids: ['tiktok'],
+    schedule: { time_zone: 'Local', sat: { start: 9 * HOUR, end: 12 * HOUR } },
+  };
   readonly started = Date.now() - rand(2, 9) * 24 * HOUR;
   filters: MockFilter[] = FILTERS.map((f) => ({ ...f, enabled: true, last_updated: new Date(Date.now() - rand(1, 5) * HOUR).toISOString() }));
   whitelistFilters: MockFilter[] = [];
@@ -290,8 +315,19 @@ class MockAdGuard {
         return { enabled: false };
       case 'GET /control/rewrite/list':
         return [{ domain: 'server.home.arpa', answer: '192.168.1.10', enabled: true }, { domain: 'nas.home.arpa', answer: '192.168.1.60', enabled: true }];
+      case 'GET /control/blocked_services/all':
+        return {
+          blocked_services: SERVICES.map(([id, name, group_id]) => ({ id, name, group_id, icon_svg: SERVICE_ICON, rules: [`||${id}.example^`] })),
+          groups: SERVICE_GROUPS.map((id) => ({ id })),
+        };
       case 'GET /control/blocked_services/get':
-        return { ids: ['tiktok'], schedule: { time_zone: 'Local' } };
+        return this.blockedServices;
+      case 'PUT /control/blocked_services/update':
+        this.blockedServices = {
+          ids: (body.ids as string[]) ?? [],
+          schedule: (body.schedule as Record<string, unknown>) ?? { time_zone: 'Local' },
+        };
+        return 'OK';
       case 'GET /control/access/list':
         return { allowed_clients: [], disallowed_clients: [], blocked_hosts: ['version.bind', 'id.server', 'hostname.bind'] };
       case 'GET /control/filtering/check_host': {
@@ -403,6 +439,7 @@ const runSync = () => {
     dns2.userRules = [...dns1.userRules];
     dns2.filters = structuredClone(dns1.filters);
     dns2.whitelistFilters = structuredClone(dns1.whitelistFilters);
+    dns2.blockedServices = structuredClone(dns1.blockedServices);
     syncCount++;
     syncRunning = false;
   }, 1500);
