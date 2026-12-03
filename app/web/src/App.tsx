@@ -1,4 +1,4 @@
-import { BarChart3, LayoutDashboard, ListTree, Server, Users } from 'lucide-react';
+import { BarChart3, LayoutDashboard, ListTree, Server, Settings, Users } from 'lucide-react';
 import { ToastProvider } from './components/bits';
 import { ProtectionControl, ServerPill, SyncBadge } from './components/Header';
 import { Skeleton, cx } from './components/ui';
@@ -8,6 +8,7 @@ import { ClientsPage } from './pages/Clients';
 import { OverviewPage } from './pages/Overview';
 import { QueryLogPage } from './pages/QueryLog';
 import { ServersPage } from './pages/Servers';
+import { SettingsPage } from './pages/Settings';
 import { StatisticsPage } from './pages/Statistics';
 
 const NAV = [
@@ -16,6 +17,7 @@ const NAV = [
   { id: 'log', label: t('nav.log'), icon: ListTree },
   { id: 'clients', label: t('nav.clients'), icon: Users },
   { id: 'servers', label: t('nav.servers'), icon: Server },
+  { id: 'settings', label: t('nav.settings'), icon: Settings },
 ];
 
 export function App() {
@@ -57,6 +59,7 @@ export function App() {
             <a
               key={id}
               href={`#/${id}`}
+              aria-current={page === id ? 'page' : undefined}
               className={cx(
                 '-mb-px flex items-center gap-2 border-b-2 px-3 py-2.5 text-[13px] font-medium whitespace-nowrap transition-colors',
                 page === id ? 'border-ink text-ink' : 'border-transparent text-ink-3 hover:text-ink-2',
@@ -74,6 +77,7 @@ export function App() {
           {page === 'log' && <QueryLogPage o={overview} />}
           {page === 'clients' && <ClientsPage o={overview} />}
           {page === 'servers' && <ServersPage o={overview} />}
+          {page === 'settings' && <SettingsPage o={overview} route={route} go={go} />}
         </main>
       </div>
     </ToastProvider>

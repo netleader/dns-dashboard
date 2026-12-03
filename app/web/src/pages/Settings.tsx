@@ -1,0 +1,56 @@
+import type { ComponentType } from 'react';
+import { Card, Empty, cx } from '../components/ui';
+import type { Overview } from '../lib/api';
+import { t } from '../lib/i18n';
+
+export interface SettingsTabProps {
+  o: Overview | null;
+}
+
+export interface SettingsTab {
+  /** Used in the route: `#/settings?tab=<id>`. */
+  id: string;
+  label: string;
+  component: ComponentType<SettingsTabProps>;
+}
+
+/** Tab registry: each settings area adds exactly one entry here. */
+export const SETTINGS_TABS: SettingsTab[] = [];
+
+export function SettingsPage({ o, route, go }: { o: Overview | null; route: string; go: (r: string) => void }) {
+  const requested = new URLSearchParams(route.split('?')[1] ?? '').get('tab');
+  const active = SETTINGS_TABS.find((tab) => tab.id === requested) ?? SETTINGS_TABS[0];
+  const Active = active?.component;
+
+  return (
+    <div className="space-y-5">
+      <div role="tablist" aria-label={t('settings.tabs')} className="flex gap-1 overflow-x-auto">
+        {SETTINGS_TABS.map((tab) => (
+          <button
+            key={tab.id}
+            role="tab"
+            id={`settings-tab-${tab.id}`}
+            aria-selected={tab.id === active?.id}
+            aria-controls="settings-panel"
+            onClick={() => go(`settings?tab=${encodeURIComponent(tab.id)}`)}
+            className={cx(
+              'rounded-xl px-3 py-1.5 text-[13px] font-medium whitespace-nowrap transition-colors',
+              tab.id === active?.id ? 'bg-white/[0.12] text-ink shadow-sm' : 'text-ink-3 hover:text-ink-2',
+            )}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+      {Active ? (
+        <div role="tabpanel" id="settings-panel" aria-labelledby={`settings-tab-${active.id}`}>
+          <Active o={o} />
+        </div>
+      ) : (
+        <Card>
+          <Empty>{t('settings.empty')}</Empty>
+        </Card>
+      )}
+    </div>
+  );
+}
