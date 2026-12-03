@@ -6,6 +6,9 @@ import type {
   AgCheckHost,
   AgClients,
   AgDnsInfo,
+  AgFilterAdd,
+  AgFilterRemove,
+  AgFilterSet,
   AgFilterStatus,
   AgQueryLog,
   AgRewrite,
@@ -161,5 +164,17 @@ export class AdGuardClient {
 
   setUserRules(rules: string[]) {
     return this.call<string>('/filtering/set_rules', { method: 'POST', body: { rules } });
+  }
+
+  addFilterUrl(body: AgFilterAdd) {
+    return this.call<string>('/filtering/add_url', { method: 'POST', body, timeoutMs: 60000 });
+  }
+
+  removeFilterUrl(body: AgFilterRemove) {
+    return this.call<string>('/filtering/remove_url', { method: 'POST', body });
+  }
+
+  setFilterUrl(body: AgFilterSet) {
+    return this.call<string>('/filtering/set_url', { method: 'POST', body, timeoutMs: 60000 });
   }
 }

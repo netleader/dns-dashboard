@@ -69,12 +69,24 @@ const FILTERS = [
   { id: 3, name: 'HaGeZi Pro', url: 'https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.txt', rules_count: 189022 },
 ];
 
+interface MockFilter {
+  id: number;
+  name: string;
+  url: string;
+  enabled: boolean;
+  rules_count: number;
+  last_updated?: string;
+}
+
 class MockAdGuard {
   entries: Entry[] = [];
   protectionEnabled = true;
   pausedUntil = 0;
   userRules = ['||tracker.example^', '@@||s.youtube.com^$important', '! Eigene Regeln'];
   readonly started = Date.now() - rand(2, 9) * 24 * HOUR;
+  filters: MockFilter[] = FILTERS.map((f) => ({ ...f, enabled: true, last_updated: new Date(Date.now() - rand(1, 5) * HOUR).toISOString() }));
+  whitelistFilters: MockFilter[] = [];
+  nextFilterId = 100;
 
   readonly share: number;
   readonly version: string;
@@ -221,7 +233,7 @@ class MockAdGuard {
       this.pausedUntil = 0;
       this.protectionEnabled = true;
     }
-    const lastUpdated = new Date(now - rand(1, 5) * HOUR).toISOString();
+    const lists = (whitelist: unknown) => (whitelist === true ? this.whitelistFilters : this.filters);
     switch (`${req.method} ${url.pathname}`) {
       case 'GET /control/status':
         return {
@@ -243,8 +255,8 @@ class MockAdGuard {
         return {
           enabled: true,
           interval: 24,
-          filters: FILTERS.map((f) => ({ ...f, enabled: true, last_updated: lastUpdated })),
-          whitelist_filters: [],
+          filters: this.filters,
+          whitelist_filters: this.whitelistFilters,
           user_rules: this.userRules,
         };
       case 'GET /control/clients':
@@ -292,14 +304,44 @@ class MockAdGuard {
         this.pausedUntil = !body.enabled && body.duration ? now + Number(body.duration) : 0;
         return 'OK';
       case 'POST /control/cache_clear':
-      case 'POST /control/filtering/refresh':
         return 'OK';
+      case 'POST /control/filtering/refresh':
+        for (const f of lists(body.whitelist)) if (f.enabled) f.last_updated = new Date(now).toISOString();
+        return { updated: lists(body.whitelist).filter((f) => f.enabled).length };
+      case 'POST /control/filtering/add_url': {
+        const list = lists(body.whitelist);
+        if (list.some((f) => f.url === body.url)) return new MockError('filter URL already added');
+        list.push({ id: this.nextFilterId++, name: String(body.name), url: String(body.url), enabled: true, rules_count: Math.floor(rand(100, 50000)), last_updated: new Date(now).toISOString() });
+        return 'OK';
+      }
+      case 'POST /control/filtering/remove_url': {
+        const list = lists(body.whitelist);
+        const idx = list.findIndex((f) => f.url === body.url);
+        if (idx < 0) return new MockError('filter URL not found');
+        list.splice(idx, 1);
+        return 'OK';
+      }
+      case 'POST /control/filtering/set_url': {
+        const f = lists(body.whitelist).find((x) => x.url === body.url);
+        if (!f) return new MockError('filter URL not found');
+        const data = body.data as { name: string; url: string; enabled: boolean };
+        Object.assign(f, { name: data.name, url: data.url, enabled: data.enabled });
+        return 'OK';
+      }
       case 'POST /control/filtering/set_rules':
         this.userRules = (body.rules as string[]) ?? [];
         return 'OK';
       default:
         return undefined;
     }
+  }
+}
+
+/** A 400 answer with a plain-text message, like AdGuard's validation errors. */
+class MockError {
+  readonly message: string;
+  constructor(message: string) {
+    this.message = message;
   }
 }
 
@@ -314,6 +356,8 @@ function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
 function send(res: ServerResponse, value: unknown) {
   if (value === undefined) {
     res.writeHead(404).end('not found');
+  } else if (value instanceof MockError) {
+    res.writeHead(400, { 'Content-Type': 'text/plain' }).end(value.message);
   } else if (typeof value === 'string') {
     res.writeHead(200, { 'Content-Type': 'text/plain' }).end(value);
   } else {
@@ -357,6 +401,8 @@ const runSync = () => {
   syncRunning = true;
   setTimeout(() => {
     dns2.userRules = [...dns1.userRules];
+    dns2.filters = structuredClone(dns1.filters);
+    dns2.whitelistFilters = structuredClone(dns1.whitelistFilters);
     syncCount++;
     syncRunning = false;
   }, 1500);

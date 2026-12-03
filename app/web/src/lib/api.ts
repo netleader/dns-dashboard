@@ -121,3 +121,29 @@ export async function postJson<T = ActionResult>(path: string, body?: unknown): 
   if (!res.ok) throw new ApiError(data.error ?? res.statusText);
   return data;
 }
+
+/** JSON request with any method (PATCH, DELETE, …); same error handling as `postJson`. */
+export async function sendJson<T = ActionResult>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  if (!res.ok) throw new ApiError(data.error ?? res.statusText);
+  return data;
+}
+
+/** A block list or allow list as returned by `GET api/settings/filters`. */
+export interface FilterListItem {
+  name: string;
+  url: string;
+  enabled: boolean;
+  rulesCount: number;
+  lastUpdated: string | null;
+}
+
+export interface FilterListsResponse {
+  blocklists: FilterListItem[];
+  allowlists: FilterListItem[];
+}

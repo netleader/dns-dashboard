@@ -82,6 +82,26 @@ export interface AgFilterStatus {
   user_rules: string[] | null;
 }
 
+/** Body of POST /control/filtering/add_url. */
+export interface AgFilterAdd {
+  name: string;
+  url: string;
+  whitelist: boolean;
+}
+
+/** Body of POST /control/filtering/remove_url. */
+export interface AgFilterRemove {
+  url: string;
+  whitelist: boolean;
+}
+
+/** Body of POST /control/filtering/set_url: `url` identifies the list, `data` is its full new state. */
+export interface AgFilterSet {
+  url: string;
+  whitelist: boolean;
+  data: { name: string; url: string; enabled: boolean };
+}
+
 export interface AgClient {
   name: string;
   ids: string[];
