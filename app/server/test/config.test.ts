@@ -1,114 +1,449 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { loadConfig } from '../src/config.ts';
 
-const NUMERIC_VARS = [
-  'POLL_INTERVAL',
-  'QUERYLOG_POLL_INTERVAL',
-  'HISTORY_RAW_DAYS',
-  'HISTORY_HOURLY_DAYS',
-  'DNS_PROBE_INTERVAL',
-  'PORT',
-] as const;
+type Env = Record<string, string | undefined>;
 
-const MISSING_OPTIONS = join(tmpdir(), `dns-dashboard-no-options-${process.pid}`, 'options.json');
+const TMP = mkdtempSync(join(tmpdir(), 'dns-dashboard-config-test-'));
+after(() => rmSync(TMP, { recursive: true, force: true }));
 
-/** Runs fn with an isolated environment: no options.json, one server, only the given numeric vars set. */
-function withEnv<T>(vars: Record<string, string>, fn: () => T): T {
-  const saved = { ...process.env };
-  try {
-    for (const name of [...NUMERIC_VARS, 'DATA_DIR', 'INGRESS_ONLY', 'DNS2_URL', 'DNS3_URL', 'DNS4_URL', 'SYNC_URL']) {
-      delete process.env[name];
-    }
-    process.env.OPTIONS_PATH = MISSING_OPTIONS;
-    process.env.DNS1_URL = 'http://dns1.test';
-    Object.assign(process.env, vars);
-    return fn();
-  } finally {
-    for (const key of Object.keys(process.env)) {
-      if (!(key in saved)) delete process.env[key];
-    }
-    Object.assign(process.env, saved);
-  }
+let fileCounter = 0;
+/** Writes content to a fresh temp file and returns its path. */
+function tempFile(content: string): string {
+  const path = join(TMP, `value-${++fileCounter}.txt`);
+  writeFileSync(path, content);
+  return path;
 }
 
-/** Asserts that loadConfig() throws an Error mentioning both the variable name and the offending value. */
-function assertRejects(name: string, value: string): void {
-  withEnv({ [name]: value }, () => {
-    assert.throws(
-      () => loadConfig(),
-      (err: unknown) => {
-        assert.ok(err instanceof Error, 'expected an Error instance');
-        assert.ok(err.message.includes(name), `message should name ${name}: ${err.message}`);
-        assert.ok(err.message.includes(value), `message should contain value "${value}": ${err.message}`);
-        return true;
-      },
-    );
+/** Smallest valid configuration: one server, nothing else. */
+const MINIMAL: Env = { DNS1_URL: 'http://192.168.1.2' };
+
+/** The full scenario of AC-1 (placeholder hosts only). */
+const FULL: Env = {
+  DNS1_URL: 'https://adguard.example.com/',
+  DNS1_NAME: 'Primary',
+  DNS1_USERNAME: 'admin1',
+  DNS1_PASSWORD: 'pw-dns1-Zq9x',
+  DNS1_COLOR: '#123456',
+  DNS1_DNS_ADDRESS: '192.168.1.2',
+  DNS2_URL: 'http://192.168.1.3:8083//',
+  DNS2_NAME: 'Secondary',
+  DNS2_USERNAME: 'admin2',
+  DNS2_PASSWORD: 'pw-dns2-Kk7y',
+  DNS2_COLOR: '#abcdef',
+  DNS2_DNS_ADDRESS: '192.168.1.3',
+  SYNC_URL: 'https://adguard-sync.example.com/',
+  SYNC_USERNAME: 'syncer',
+  SYNC_PASSWORD: 'pw-sync-Rr3w',
+  ORIGIN: 'dns1',
+};
+
+/** Calls loadConfig(env), expects an Error and returns its message. */
+function errorOf(env: Env): string {
+  let caught: unknown;
+  try {
+    loadConfig(env as NodeJS.ProcessEnv);
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught !== undefined, `expected loadConfig to throw for ${JSON.stringify(env)}`);
+  assert.ok(caught instanceof Error, 'expected an Error instance');
+  return caught.message;
+}
+
+/** Asserts loadConfig(env) throws an Error whose message contains every needle and none of the forbidden strings. */
+function assertConfigError(env: Env, needles: string[], forbidden: string[] = []): string {
+  const message = errorOf(env);
+  for (const needle of needles) {
+    assert.ok(message.includes(needle), `message should contain "${needle}": ${message}`);
+  }
+  for (const secret of forbidden) {
+    assert.ok(!message.includes(secret), `message must not contain "${secret}": ${message}`);
+  }
+  return message;
+}
+
+const load = (env: Env) => loadConfig(env as NodeJS.ProcessEnv);
+
+// ---------------------------------------------------------------- AC-1
+
+test('AC-1: env-only configuration returns both servers, sync and origin with trailing slashes stripped', () => {
+  const cfg = load(FULL);
+  assert.deepEqual(cfg.servers, [
+    {
+      id: 'dns1',
+      name: 'Primary',
+      url: 'https://adguard.example.com',
+      username: 'admin1',
+      password: 'pw-dns1-Zq9x',
+      color: '#123456',
+      dnsAddress: '192.168.1.2',
+    },
+    {
+      id: 'dns2',
+      name: 'Secondary',
+      url: 'http://192.168.1.3:8083',
+      username: 'admin2',
+      password: 'pw-dns2-Kk7y',
+      color: '#abcdef',
+      dnsAddress: '192.168.1.3',
+    },
+  ]);
+  assert.deepEqual(cfg.sync, {
+    url: 'https://adguard-sync.example.com',
+    username: 'syncer',
+    password: 'pw-sync-Rr3w',
+  });
+  assert.equal(cfg.origin, 'dns1');
+});
+
+test('AC-1: a different env produces a different configuration (values come from env)', () => {
+  const cfg = load({
+    DNS1_URL: 'http://192.168.1.20:3000',
+    DNS1_NAME: 'Alpha',
+    DNS2_URL: 'https://dns-b.example.com',
+    DNS2_NAME: 'Beta',
+    DNS3_URL: 'https://dns-c.example.com/',
+    DNS3_NAME: 'Gamma',
+    ORIGIN: 'dns3',
+  });
+  assert.deepEqual(
+    cfg.servers.map((s) => [s.id, s.name, s.url]),
+    [
+      ['dns1', 'Alpha', 'http://192.168.1.20:3000'],
+      ['dns2', 'Beta', 'https://dns-b.example.com'],
+      ['dns3', 'Gamma', 'https://dns-c.example.com'],
+    ],
+  );
+  assert.equal(cfg.servers[0].username, undefined);
+  assert.equal(cfg.servers[0].password, undefined);
+  assert.equal(cfg.sync, undefined);
+  assert.equal(cfg.origin, 'dns3');
+});
+
+test('AC-1: the old *_USER/*_PASS names are not read', () => {
+  const cfg = load({
+    ...MINIMAL,
+    DNS1_USER: 'legacy-user',
+    DNS1_PASS: 'legacy-pass',
+    SYNC_URL: 'https://adguard-sync.example.com',
+    SYNC_USER: 'legacy-sync',
+    SYNC_PASS: 'legacy-sync-pass',
+  });
+  assert.equal(cfg.servers[0].username, undefined);
+  assert.equal(cfg.servers[0].password, undefined);
+  assert.equal(cfg.sync?.url, 'https://adguard-sync.example.com');
+  assert.equal(cfg.sync?.username, undefined);
+  assert.equal(cfg.sync?.password, undefined);
+});
+
+// ---------------------------------------------------------------- AC-2
+
+test('AC-2: a file named by OPTIONS_PATH is ignored and INGRESS_ONLY has no effect', () => {
+  const optionsPath = tempFile(
+    JSON.stringify({
+      servers: [
+        { name: 'FromFile1', url: 'http://192.0.2.50' },
+        { name: 'FromFile2', url: 'http://192.0.2.51' },
+        { name: 'FromFile3', url: 'http://192.0.2.52' },
+      ],
+      sync_url: 'http://192.0.2.60',
+      origin: 'dns3',
+    }),
+  );
+  const cfg = load({ ...MINIMAL, DNS1_NAME: 'EnvOnly', OPTIONS_PATH: optionsPath, INGRESS_ONLY: 'true' });
+  assert.deepEqual(
+    cfg.servers.map((s) => [s.id, s.name, s.url]),
+    [['dns1', 'EnvOnly', 'http://192.168.1.2']],
+  );
+  assert.equal(cfg.sync, undefined);
+  assert.equal(cfg.origin, 'auto');
+  assert.equal('ingressOnly' in cfg, false, 'AppConfig must not have ingressOnly');
+});
+
+test('AC-2: an env without DNS1_URL fails even if OPTIONS_PATH names a file with servers', () => {
+  const optionsPath = tempFile(JSON.stringify({ servers: [{ name: 'FromFile', url: 'http://192.0.2.50' }] }));
+  // Control: with DNS1_URL in env, the env server is used and the file's server is not.
+  assert.deepEqual(
+    load({ ...MINIMAL, OPTIONS_PATH: optionsPath }).servers.map((s) => s.url),
+    ['http://192.168.1.2'],
+  );
+  assertConfigError({ OPTIONS_PATH: optionsPath }, ['DNS1_URL']);
+});
+
+// ---------------------------------------------------------------- AC-3
+
+test('AC-3: missing or empty DNS1_URL throws an Error naming DNS1_URL', () => {
+  // Control: the same env with DNS1_URL loads, so the error is caused by DNS1_URL alone.
+  assert.equal(load({ DNS1_URL: 'http://192.168.1.2', DNS1_NAME: 'One' }).servers.length, 1);
+  assertConfigError({ DNS1_NAME: 'One' }, ['DNS1_URL']);
+  assertConfigError({ DNS1_URL: '', DNS1_NAME: 'One' }, ['DNS1_URL']);
+  assertConfigError({}, ['DNS1_URL']);
+});
+
+// ---------------------------------------------------------------- AC-4
+
+test('AC-4: DNS3_URL without DNS2_URL throws an Error naming DNS2_URL', () => {
+  // Control: without the gap, three servers load.
+  assert.equal(
+    load({ DNS1_URL: 'http://192.168.1.2', DNS2_URL: 'http://192.168.1.3', DNS3_URL: 'http://192.168.1.4' }).servers
+      .length,
+    3,
+  );
+  assertConfigError({ DNS1_URL: 'http://192.168.1.2', DNS3_URL: 'http://192.168.1.4' }, ['DNS2_URL']);
+});
+
+test('AC-4: DNS4_URL without DNS3_URL throws an Error naming DNS3_URL', () => {
+  assertConfigError(
+    { DNS1_URL: 'http://192.168.1.2', DNS2_URL: 'http://192.168.1.3', DNS4_URL: 'http://192.168.1.5' },
+    ['DNS3_URL'],
+  );
+});
+
+// ---------------------------------------------------------------- AC-5
+
+for (const value of ['not-a-url', 'ftp://192.0.2.1', 'file:///etc/passwd']) {
+  test(`AC-5: DNS1_URL=${value} throws an Error naming DNS1_URL and the value`, () => {
+    assertConfigError({ DNS1_URL: value }, ['DNS1_URL', value]);
   });
 }
 
-test('AC-1: POLL_INTERVAL=abc throws an Error naming the variable and the value', () => {
-  assertRejects('POLL_INTERVAL', 'abc');
+test('AC-5: an invalid DNS2_URL throws an Error naming DNS2_URL and the value', () => {
+  assertConfigError({ ...MINIMAL, DNS2_URL: 'ftp://192.0.2.2' }, ['DNS2_URL', 'ftp://192.0.2.2']);
 });
 
-const AC2_CASES: Array<[string, string]> = [
-  ['QUERYLOG_POLL_INTERVAL', 'x-qlog'],
-  ['HISTORY_RAW_DAYS', 'x-raw'],
-  ['HISTORY_HOURLY_DAYS', 'x-hourly'],
-  ['DNS_PROBE_INTERVAL', 'x-probe'],
-  ['PORT', 'x-port'],
+test('AC-5: an invalid SYNC_URL throws an Error naming SYNC_URL and the value', () => {
+  assertConfigError({ ...MINIMAL, SYNC_URL: 'sync-host-without-scheme' }, ['SYNC_URL', 'sync-host-without-scheme']);
+  assertConfigError({ ...MINIMAL, SYNC_URL: 'ftp://192.0.2.3' }, ['SYNC_URL', 'ftp://192.0.2.3']);
+});
+
+test('AC-5: http: and https: URLs are accepted', () => {
+  const cfg = load({
+    DNS1_URL: 'http://192.168.1.2',
+    DNS2_URL: 'https://adguard.example.com',
+    SYNC_URL: 'http://192.168.1.9:8080',
+  });
+  assert.equal(cfg.servers[0].url, 'http://192.168.1.2');
+  assert.equal(cfg.servers[1].url, 'https://adguard.example.com');
+  assert.equal(cfg.sync?.url, 'http://192.168.1.9:8080');
+});
+
+// ---------------------------------------------------------------- AC-6
+
+const PAIRS: Array<{ user: string; pass: string; base: Env }> = [
+  { user: 'DNS1_USERNAME', pass: 'DNS1_PASSWORD', base: MINIMAL },
+  { user: 'DNS2_USERNAME', pass: 'DNS2_PASSWORD', base: { ...MINIMAL, DNS2_URL: 'http://192.168.1.3' } },
+  { user: 'SYNC_USERNAME', pass: 'SYNC_PASSWORD', base: { ...MINIMAL, SYNC_URL: 'https://adguard-sync.example.com' } },
+  { user: 'AUTH_USERNAME', pass: 'AUTH_PASSWORD', base: MINIMAL },
 ];
 
-for (const [name, value] of AC2_CASES) {
-  test(`AC-2: ${name}=${value} throws an Error naming the variable and the value`, () => {
-    assertRejects(name, value);
+for (const { user, pass, base } of PAIRS) {
+  test(`AC-6: ${user} without ${pass} throws an Error naming both variables`, () => {
+    assertConfigError({ ...base, [user]: 'someone' }, [user, pass]);
+  });
+
+  test(`AC-6: ${pass} without ${user} throws an Error naming both variables`, () => {
+    assertConfigError({ ...base, [pass]: 'pw-lonely-Qx81' }, [user, pass], ['pw-lonely-Qx81']);
   });
 }
 
-test('AC-3: POLL_INTERVAL=Infinity throws because only finite numbers are valid', () => {
-  withEnv({ POLL_INTERVAL: 'Infinity' }, () => {
-    assert.throws(() => loadConfig(), Error);
-  });
+// ---------------------------------------------------------------- AC-7
+
+test('AC-7: ORIGIN=dns3 with two servers throws an Error naming ORIGIN', () => {
+  const env = { DNS1_URL: 'http://192.168.1.2', DNS2_URL: 'http://192.168.1.3' };
+  // Control: valid origins load.
+  assert.equal(load({ ...env, ORIGIN: 'dns2' }).origin, 'dns2');
+  assert.equal(load({ ...env, ORIGIN: 'auto' }).origin, 'auto');
+  assertConfigError({ ...env, ORIGIN: 'dns3' }, ['ORIGIN']);
 });
 
-test('AC-4: valid POLL_INTERVAL=15 and PORT=9000 are used as numbers', () => {
-  const cfg = withEnv({ POLL_INTERVAL: '15', PORT: '9000' }, () => loadConfig());
+test('AC-7: ORIGIN=foo throws an Error naming ORIGIN', () => {
+  assertConfigError({ ...MINIMAL, ORIGIN: 'foo' }, ['ORIGIN']);
+});
+
+test('AC-7: unset ORIGIN means auto', () => {
+  assert.equal(load(MINIMAL).origin, 'auto');
+});
+
+// ---------------------------------------------------------------- AC-8
+
+const NUMERIC: Array<{ name: string; key: string; min: number; max: number; def: number }> = [
+  { name: 'POLL_INTERVAL', key: 'pollInterval', min: 3, max: 300, def: 10 },
+  { name: 'QUERYLOG_POLL_INTERVAL', key: 'querylogPollInterval', min: 2, max: 300, def: 5 },
+  { name: 'HISTORY_RAW_DAYS', key: 'historyRawDays', min: 1, max: 90, def: 7 },
+  { name: 'HISTORY_HOURLY_DAYS', key: 'historyHourlyDays', min: 7, max: 1825, def: 365 },
+  { name: 'DNS_PROBE_INTERVAL', key: 'dnsProbeInterval', min: 10, max: 3600, def: 60 },
+  { name: 'PORT', key: 'port', min: 1, max: 65535, def: 8099 },
+];
+
+const numberOf = (cfg: ReturnType<typeof loadConfig>, key: string) => (cfg as unknown as Record<string, unknown>)[key];
+
+/** Asserts the message names the allowed range, i.e. contains both bounds as standalone numbers. */
+function assertNamesRange(message: string, min: number, max: number): void {
+  assert.match(message, new RegExp(`(^|[^\\d.])${min}([^\\d.]|$)`), `message should name the minimum ${min}: ${message}`);
+  assert.match(message, new RegExp(`(^|[^\\d.])${max}([^\\d.]|$)`), `message should name the maximum ${max}: ${message}`);
+}
+
+for (const { name, key, min, max, def } of NUMERIC) {
+  for (const value of ['abc', '1.5', 'Infinity', String(min - 1), String(max + 1)]) {
+    test(`AC-8: ${name}=${value} throws an Error naming the variable, the value and the range ${min}-${max}`, () => {
+      const message = assertConfigError({ ...MINIMAL, [name]: value }, [name, value]);
+      assertNamesRange(message, min, max);
+    });
+  }
+
+  test(`AC-8: ${name} accepts the bounds ${min} and ${max}`, () => {
+    assert.equal(numberOf(load({ ...MINIMAL, [name]: String(min) }), key), min);
+    assert.equal(numberOf(load({ ...MINIMAL, [name]: String(max) }), key), max);
+  });
+
+  test(`AC-8: ${name} unset or empty means the default ${def}`, () => {
+    assert.equal(numberOf(load(MINIMAL), key), def);
+    assert.equal(numberOf(load({ ...MINIMAL, [name]: '' }), key), def);
+  });
+}
+
+test('AC-8: valid POLL_INTERVAL=15 and PORT=9000 are used as numbers', () => {
+  const cfg = load({ ...MINIMAL, POLL_INTERVAL: '15', PORT: '9000' });
   assert.equal(cfg.pollInterval, 15);
   assert.equal(cfg.port, 9000);
 });
 
-const DEFAULTS = {
-  pollInterval: 10,
-  querylogPollInterval: 5,
-  historyRawDays: 7,
-  historyHourlyDays: 365,
-  dnsProbeInterval: 60,
-  port: 8099,
-};
-
-const pickNumeric = (cfg: ReturnType<typeof loadConfig>) => ({
-  pollInterval: cfg.pollInterval,
-  querylogPollInterval: cfg.querylogPollInterval,
-  historyRawDays: cfg.historyRawDays,
-  historyHourlyDays: cfg.historyHourlyDays,
-  dnsProbeInterval: cfg.dnsProbeInterval,
-  port: cfg.port,
+test('AC-8: POLL_INTERVAL=1 is an error, not clamped', () => {
+  const message = assertConfigError({ ...MINIMAL, POLL_INTERVAL: '1' }, ['POLL_INTERVAL']);
+  assertNamesRange(message, 3, 300);
 });
 
-test('AC-5: unset numeric variables fall back to the defaults', () => {
-  const cfg = withEnv({}, () => loadConfig());
-  assert.deepEqual(pickNumeric(cfg), DEFAULTS);
+// ---------------------------------------------------------------- AC-9
+
+test('AC-9: several invalid values are all listed in one Error, one per line', () => {
+  const message = errorOf({
+    DNS1_URL: 'http://192.168.1.2',
+    DNS2_URL: 'not-a-url',
+    HISTORY_RAW_DAYS: 'abc',
+    PORT: '0',
+    LOG_LEVEL: 'verbose',
+    ORIGIN: 'foo',
+  });
+  const lines = message.split('\n');
+  const names = ['DNS2_URL', 'HISTORY_RAW_DAYS', 'PORT', 'LOG_LEVEL', 'ORIGIN'];
+  const indexes = names.map((name) => {
+    const i = lines.findIndex((line) => line.includes(name));
+    assert.ok(i >= 0, `message should list ${name}: ${message}`);
+    return i;
+  });
+  assert.equal(new Set(indexes).size, names.length, `each problem should be on its own line: ${message}`);
 });
 
-test('AC-5: empty numeric variables fall back to the defaults', () => {
-  const empty = Object.fromEntries(NUMERIC_VARS.map((n) => [n, '']));
-  const cfg = withEnv(empty, () => loadConfig());
-  assert.deepEqual(pickNumeric(cfg), DEFAULTS);
+// ---------------------------------------------------------------- AC-10
+
+test('AC-10: DNS1_PASSWORD_FILE is read and its trailing newline trimmed', () => {
+  const cfg = load({ ...MINIMAL, DNS1_USERNAME: 'admin', DNS1_PASSWORD_FILE: tempFile('secret\n') });
+  assert.equal(cfg.servers[0].password, 'secret');
+  assert.equal(cfg.servers[0].username, 'admin');
 });
 
-test('AC-6: POLL_INTERVAL=1 is still clamped to the minimum of 3', () => {
-  const cfg = withEnv({ POLL_INTERVAL: '1' }, () => loadConfig());
-  assert.equal(cfg.pollInterval, 3);
+test('AC-10: <VAR>_FILE works for every kind of variable', () => {
+  const cfg = load({
+    DNS1_URL_FILE: tempFile('https://adguard.example.com/\n'),
+    DNS1_USERNAME_FILE: tempFile('file-user\n'),
+    DNS1_PASSWORD: 'pw-inline-Tt5',
+    SYNC_URL: 'https://adguard-sync.example.com',
+    SYNC_USERNAME: 'syncer',
+    SYNC_PASSWORD_FILE: tempFile('sync-secret \r\n'),
+    AUTH_USERNAME: 'dash',
+    AUTH_PASSWORD_FILE: tempFile('dash-secret\n\n'),
+    POLL_INTERVAL_FILE: tempFile('42\n'),
+    LOG_LEVEL_FILE: tempFile('debug\n'),
+  });
+  assert.equal(cfg.servers[0].url, 'https://adguard.example.com');
+  assert.equal(cfg.servers[0].username, 'file-user');
+  assert.equal(cfg.servers[0].password, 'pw-inline-Tt5');
+  assert.equal(cfg.sync?.password, 'sync-secret');
+  assert.deepEqual(cfg.auth, { username: 'dash', password: 'dash-secret' });
+  assert.equal(cfg.pollInterval, 42);
+  assert.equal(cfg.logLevel, 'debug');
+});
+
+// ---------------------------------------------------------------- AC-11
+
+test('AC-11: both DNS1_PASSWORD and DNS1_PASSWORD_FILE set throws an Error naming the variable', () => {
+  const path = tempFile('file-secret-Hh2\n');
+  assertConfigError(
+    { ...MINIMAL, DNS1_USERNAME: 'admin', DNS1_PASSWORD: 'inline-secret-Gg1', DNS1_PASSWORD_FILE: path },
+    ['DNS1_PASSWORD'],
+    ['inline-secret-Gg1', 'file-secret-Hh2'],
+  );
+});
+
+test('AC-11: both POLL_INTERVAL and POLL_INTERVAL_FILE set throws an Error naming the variable', () => {
+  assertConfigError({ ...MINIMAL, POLL_INTERVAL: '15', POLL_INTERVAL_FILE: tempFile('20\n') }, ['POLL_INTERVAL']);
+});
+
+test('AC-11: an unreadable <VAR>_FILE throws an Error naming the variable and the path', () => {
+  const missing = join(TMP, 'does-not-exist', 'password.txt');
+  assertConfigError({ ...MINIMAL, DNS1_USERNAME: 'admin', DNS1_PASSWORD_FILE: missing }, ['DNS1_PASSWORD', missing]);
+});
+
+// ---------------------------------------------------------------- AC-12
+
+test('AC-12: error messages never contain *_PASSWORD values or *_FILE contents', () => {
+  const dnsPw = 'pw-dns1-Leak1';
+  const syncPw = 'pw-sync-Leak2';
+  const authFileContent = 'pw-auth-Leak3';
+  const message = assertConfigError(
+    {
+      DNS1_URL: 'http://192.168.1.2',
+      DNS1_USERNAME: 'admin',
+      DNS1_PASSWORD: dnsPw,
+      DNS2_URL: 'http://192.168.1.3',
+      DNS2_PASSWORD: 'pw-dns2-Leak4',
+      SYNC_URL: 'https://adguard-sync.example.com',
+      SYNC_USERNAME: 'syncer',
+      SYNC_PASSWORD: syncPw,
+      AUTH_PASSWORD: 'pw-auth-inline-Leak5',
+      AUTH_PASSWORD_FILE: tempFile(`${authFileContent}\n`),
+      POLL_INTERVAL: 'abc',
+    },
+    ['DNS2_USERNAME', 'AUTH_PASSWORD', 'POLL_INTERVAL'],
+  );
+  for (const secret of [dnsPw, 'pw-dns2-Leak4', syncPw, 'pw-auth-inline-Leak5', authFileContent]) {
+    assert.ok(!message.includes(secret), `message must not contain "${secret}": ${message}`);
+  }
+});
+
+// ---------------------------------------------------------------- AC-13
+
+test('AC-13: AUTH_*, LOG_LEVEL and DATA_DIR are taken from env', () => {
+  const cfg = load({
+    ...MINIMAL,
+    AUTH_USERNAME: 'dash',
+    AUTH_PASSWORD: 'pw-auth-Mm4',
+    LOG_LEVEL: 'info',
+    DATA_DIR: '/srv/dns-dashboard-data',
+  });
+  assert.deepEqual(cfg.auth, { username: 'dash', password: 'pw-auth-Mm4' });
+  assert.equal(cfg.logLevel, 'info');
+  assert.equal(cfg.dataDir, '/srv/dns-dashboard-data');
+});
+
+test('AC-13: defaults are auth undefined, logLevel warn, dataDir ./.data', () => {
+  const cfg = load(MINIMAL);
+  assert.equal(cfg.auth, undefined);
+  assert.equal(cfg.logLevel, 'warn');
+  assert.equal(cfg.dataDir, './.data');
+});
+
+test('AC-13: every allowed LOG_LEVEL is accepted', () => {
+  for (const level of ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']) {
+    assert.equal(load({ ...MINIMAL, LOG_LEVEL: level }).logLevel, level);
+  }
+});
+
+test('AC-13: LOG_LEVEL outside the allowed set throws an Error naming LOG_LEVEL', () => {
+  assertConfigError({ ...MINIMAL, LOG_LEVEL: 'verbose' }, ['LOG_LEVEL']);
+  assertConfigError({ ...MINIMAL, LOG_LEVEL: 'warning' }, ['LOG_LEVEL']);
 });

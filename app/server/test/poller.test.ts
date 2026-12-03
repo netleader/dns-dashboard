@@ -70,7 +70,7 @@ test('Poller clears stale version info and re-checks version.json when running v
 
   const config: AppConfig = {
     port: 0,
-    ingressOnly: false,
+    logLevel: 'warn',
     dataDir: '/tmp',
     pollInterval: 30,
     querylogPollInterval: 30,
