@@ -9,6 +9,7 @@ import { type LogEntry, filterListNames, normalizeItem } from '../querylog.ts';
 import { parseUserRules } from '../settings/rules.ts';
 import { parseIds, parseSchedule, serviceCatalogue } from '../settings/blocked-services.ts';
 import { accessLists, parseAccessBody } from '../settings/access.ts';
+import { parseRewrite } from '../settings/rewrites.ts';
 import { type SettingsWrite, applySettingsWrite, replySettingsWrite, settleWrites } from '../settings/write.ts';
 
 const RESPONSE_STATUSES = new Set([
@@ -389,6 +390,38 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
     const parsed = parseAccessBody(req.body);
     if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
     return settingsWrite(reply, (s) => s.client.setAccessList(parsed.lists));
+  });
+
+  // ---- Settings: DNS rewrites ----------------------------------------------
+
+  app.get('/api/settings/rewrites', async (_req, reply) => {
+    const origin = poller.server(poller.originId())!;
+    try {
+      const list = (await origin.client.rewrites()) ?? [];
+      return list.map((r) => ({ domain: r.domain, answer: r.answer }));
+    } catch (err) {
+      return reply.code(502).send({ error: errorMessage(err) });
+    }
+  });
+
+  app.post('/api/settings/rewrites', async (req, reply) => {
+    const entry = parseRewrite(req.body);
+    if (!entry) return reply.code(400).send({ error: 'Invalid domain or answer' });
+    return settingsWrite(reply, (s) => s.client.addRewrite(entry));
+  });
+
+  app.put('/api/settings/rewrites', async (req, reply) => {
+    const body = (req.body ?? {}) as { target?: unknown; update?: unknown };
+    const target = parseRewrite(body.target);
+    const update = parseRewrite(body.update);
+    if (!target || !update) return reply.code(400).send({ error: 'Invalid domain or answer' });
+    return settingsWrite(reply, (s) => s.client.updateRewrite(target, update));
+  });
+
+  app.delete('/api/settings/rewrites', async (req, reply) => {
+    const entry = parseRewrite(req.body);
+    if (!entry) return reply.code(400).send({ error: 'Invalid domain or answer' });
+    return settingsWrite(reply, (s) => s.client.deleteRewrite(entry));
   });
 
   // ---- Actions -------------------------------------------------------------
