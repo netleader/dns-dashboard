@@ -5,6 +5,8 @@ import type {
   AgBlockedServices,
   AgBlockedServicesAll,
   AgCheckHost,
+  AgClient,
+  AgClientUpdate,
   AgClients,
   AgDnsConfig,
   AgDnsInfo,
@@ -258,5 +260,17 @@ export class AdGuardClient {
   /** Upstream tests can take a while (AdGuard queries every upstream). */
   testUpstreamDns(body: AgUpstreamTestRequest) {
     return this.call<AgUpstreamTestResult>('/test_upstream_dns', { method: 'POST', body, timeoutMs: 30000 });
+  }
+
+  addClient(body: AgClient) {
+    return this.call<string>('/clients/add', { method: 'POST', body });
+  }
+
+  updateClient(body: AgClientUpdate) {
+    return this.call<string>('/clients/update', { method: 'POST', body });
+  }
+
+  deleteClient(name: string) {
+    return this.call<string>('/clients/delete', { method: 'POST', body: { name } });
   }
 }

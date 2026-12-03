@@ -12,6 +12,7 @@ import { accessLists, parseAccessBody } from '../settings/access.ts';
 import { parseRewrite } from '../settings/rewrites.ts';
 import { applyGeneral, parseGeneralPatch, readGeneral } from '../settings/general.ts';
 import { registerDnsSettings } from '../settings/dns.ts';
+import { clientsSettings, parseClient } from '../settings/clients.ts';
 import { type SettingsWrite, applySettingsWrite, replySettingsWrite, settleWrites } from '../settings/write.ts';
 
 const RESPONSE_STATUSES = new Set([
@@ -440,6 +441,53 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
     const parsed = parseGeneralPatch(req.body);
     if ('error' in parsed) return reply.code(400).send({ error: parsed.error });
     return settingsWrite(reply, (s) => applyGeneral(s.client, parsed.patch));
+  });
+
+  // ---- Settings: persistent clients ----------------------------------------
+
+  app.get('/api/settings/clients', async (_req, reply) => {
+    try {
+      return clientsSettings(await poller.server(poller.originId())!.client.clients());
+    } catch (err) {
+      return reply.code(502).send({ error: errorMessage(err) });
+    }
+  });
+
+  /** Validates a client body against the origin's supported tags and existing names (except `currentName`). */
+  async function validClient(reply: FastifyReply, body: unknown, currentName?: string) {
+    let current;
+    try {
+      current = clientsSettings(await poller.server(poller.originId())!.client.clients());
+    } catch (err) {
+      reply.code(502).send({ error: errorMessage(err) });
+      return null;
+    }
+    const takenNames = current.clients.map((c) => c.name).filter((n) => n !== currentName);
+    const parsed = parseClient(body, { supportedTags: current.supportedTags, takenNames });
+    if ('error' in parsed) {
+      reply.code(400).send({ error: parsed.error });
+      return null;
+    }
+    return parsed.client;
+  }
+
+  app.post('/api/settings/clients', async (req, reply) => {
+    const client = await validClient(reply, req.body);
+    if (!client) return reply;
+    return settingsWrite(reply, (s) => s.client.addClient(client));
+  });
+
+  app.put<{ Params: { name: string } }>('/api/settings/clients/:name', async (req, reply) => {
+    const name = req.params.name;
+    const data = await validClient(reply, req.body, name);
+    if (!data) return reply;
+    return settingsWrite(reply, (s) => s.client.updateClient({ name, data }));
+  });
+
+  app.delete<{ Params: { name: string } }>('/api/settings/clients/:name', async (req, reply) => {
+    const name = req.params.name;
+    if (!name) return reply.code(400).send({ error: 'Name is required' });
+    return settingsWrite(reply, (s) => s.client.deleteClient(name));
   });
 
   // ---- Actions -------------------------------------------------------------

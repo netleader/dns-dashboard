@@ -1,5 +1,5 @@
 // Response types come straight from the server code (type-only imports, erased at build time).
-import type { AgSchedule, AgWeekday } from '../../../server/src/adguard/types.ts';
+import type { AgClient, AgSchedule, AgWeekday } from '../../../server/src/adguard/types.ts';
 import type { Alert } from '../../../server/src/alerts.ts';
 import type { StatsQueries } from '../../../server/src/db/queries.ts';
 import type { DriftArea, DriftReport } from '../../../server/src/drift.ts';
@@ -7,8 +7,9 @@ import type { Overview } from '../../../server/src/overview.ts';
 import type { LogEntry } from '../../../server/src/querylog.ts';
 import type { BlockedService } from '../../../server/src/settings/blocked-services.ts';
 import type { GeneralPatch, GeneralSettings } from '../../../server/src/settings/general.ts';
+import type { ClientsSettings } from '../../../server/src/settings/clients.ts';
 
-export type { AgSchedule, AgWeekday, Alert, BlockedService, DriftArea, DriftReport, GeneralPatch, GeneralSettings, LogEntry, Overview };
+export type { AgClient, AgSchedule, AgWeekday, Alert, BlockedService, ClientsSettings, DriftArea, DriftReport, GeneralPatch, GeneralSettings, LogEntry, Overview };
 export type StatsBundle = ReturnType<StatsQueries['bundle']> & { range: RangeKey };
 export type ServerSummary = Overview['servers'][number];
 export type TopEntry = StatsBundle['topDomains'][number];

@@ -171,6 +171,11 @@ class MockAdGuard {
   filters: MockFilter[] = FILTERS.map((f) => ({ ...f, enabled: true, last_updated: new Date(Date.now() - rand(1, 5) * HOUR).toISOString() }));
   whitelistFilters: MockFilter[] = [];
   nextFilterId = 100;
+  /** Persistent clients (AdGuard v0.107 shape), editable via clients/add|update|delete. */
+  clients: MockClient[] = [
+    mockClient({ name: 'Kids-iPad', ids: ['192.168.1.22'], tags: ['user_child'], use_global_settings: false, parental_enabled: true, safebrowsing_enabled: true }),
+    mockClient({ name: 'Living-Room-TV', ids: ['192.168.1.23', '192.168.1.31'], tags: ['device_tv'] }),
+  ];
 
   readonly share: number;
   readonly version: string;
@@ -344,12 +349,32 @@ class MockAdGuard {
         };
       case 'GET /control/clients':
         return {
-          clients: [
-            { name: 'Kids-iPad', ids: ['192.168.1.22'], tags: ['user_child'], use_global_settings: false, filtering_enabled: true, parental_enabled: true, safebrowsing_enabled: true },
-            { name: 'Living-Room-TV', ids: ['192.168.1.23', '192.168.1.31'], tags: ['device_tv'], use_global_settings: true },
-          ],
-          auto_clients: CLIENTS.map(([ip, name]) => ({ ip, name, source: 'rDNS' })),
+          clients: this.clients,
+          auto_clients: CLIENTS.map(([ip, name]) => ({ ip, name, source: 'rDNS', whois_info: {} })),
+          supported_tags: SUPPORTED_TAGS,
         };
+      case 'POST /control/clients/add': {
+        const data = body as MockClient;
+        if (this.clients.some((c) => c.name === data.name)) return new MockError(`client with name "${data.name}" already exists`);
+        this.clients.push(mockClient(data));
+        return 'OK';
+      }
+      case 'POST /control/clients/update': {
+        const idx = this.clients.findIndex((c) => c.name === body.name);
+        if (idx < 0) return new MockError('client not found');
+        const data = body.data as MockClient;
+        if (data.name !== body.name && this.clients.some((c) => c.name === data.name)) {
+          return new MockError(`client with name "${data.name}" already exists`);
+        }
+        this.clients[idx] = mockClient(data);
+        return 'OK';
+      }
+      case 'POST /control/clients/delete': {
+        const idx = this.clients.findIndex((c) => c.name === body.name);
+        if (idx < 0) return new MockError('client not found');
+        this.clients.splice(idx, 1);
+        return 'OK';
+      }
       case 'GET /control/dns_info':
         return { ...structuredClone(this.dnsConfig), protection_enabled: this.protectionEnabled, cache_enabled: this.dnsConfig.cache_size > 0 };
       case 'POST /control/dns_config':
@@ -474,6 +499,35 @@ class MockAdGuard {
         return undefined;
     }
   }
+}
+
+const SUPPORTED_TAGS = [
+  'device_audio', 'device_camera', 'device_gameconsole', 'device_laptop', 'device_nas', 'device_other', 'device_pc',
+  'device_phone', 'device_printer', 'device_securityalarm', 'device_tablet', 'device_tv', 'os_android', 'os_ios',
+  'os_linux', 'os_macos', 'os_other', 'os_windows', 'user_admin', 'user_child', 'user_regular',
+];
+
+type MockClient = Record<string, unknown> & { name: string; ids: string[] };
+
+/** A persistent client with AdGuard's defaults for every field that is not given. */
+function mockClient(data: MockClient): MockClient {
+  return {
+    tags: [],
+    use_global_settings: true,
+    filtering_enabled: true,
+    parental_enabled: false,
+    safebrowsing_enabled: false,
+    safe_search: { enabled: false, bing: true, duckduckgo: true, ecosia: true, google: true, pixabay: true, yandex: true, youtube: true },
+    use_global_blocked_services: true,
+    blocked_services: [],
+    blocked_services_schedule: { time_zone: 'Local' },
+    upstreams: [],
+    upstreams_cache_enabled: false,
+    upstreams_cache_size: 0,
+    ignore_querylog: false,
+    ignore_statistics: false,
+    ...data,
+  };
 }
 
 /** A 400 answer with a plain-text message, like AdGuard's validation errors. */
