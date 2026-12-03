@@ -6,6 +6,7 @@ import { errorMessage } from '../http.ts';
 import { type Overview, type OverviewBuilder, clientNameResolver, serverSummary } from '../overview.ts';
 import type { Poller, ServerState } from '../poller.ts';
 import { type LogEntry, filterListNames, normalizeItem } from '../querylog.ts';
+import { parseUserRules } from '../settings/rules.ts';
 import { type SettingsWrite, applySettingsWrite, replySettingsWrite, settleWrites } from '../settings/write.ts';
 
 const RESPONSE_STATUSES = new Set([
@@ -315,6 +316,24 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
     if (!url) return reply.code(400).send({ error: 'URL is required' });
     const body = { url, whitelist: req.body.whitelist === true };
     return settingsWrite(reply, (s) => s.client.removeFilterUrl(body));
+  });
+
+  // ---- Settings: custom filtering rules -------------------------------------
+
+  app.get('/api/settings/rules', async (_req, reply) => {
+    try {
+      const status = await poller.server(poller.originId())!.client.filteringStatus();
+      return { rules: status.user_rules ?? [] };
+    } catch (err) {
+      return reply.code(502).send({ error: errorMessage(err) });
+    }
+  });
+
+  // 50,000 long rules can exceed Fastify's default 1 MiB body limit; the line count is checked separately.
+  app.put('/api/settings/rules', { bodyLimit: 16 * 1024 * 1024 }, async (req, reply) => {
+    const parsed = parseUserRules(req.body);
+    if ('error' in parsed) return reply.code(400).send({ error: parsed.error });
+    return settingsWrite(reply, (s) => s.client.setUserRules(parsed.rules));
   });
 
   // ---- Actions -------------------------------------------------------------

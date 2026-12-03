@@ -3,6 +3,7 @@ import { Card, Empty, cx } from '../components/ui';
 import type { Overview } from '../lib/api';
 import { t } from '../lib/i18n';
 import { FilterListsTab } from './settings/FilterLists';
+import { RulesTab } from './settings/RulesTab';
 
 export interface SettingsTabProps {
   o: Overview | null;
@@ -18,6 +19,7 @@ export interface SettingsTab {
 /** Tab registry: each settings area adds exactly one entry here. */
 export const SETTINGS_TABS: SettingsTab[] = [
   { id: 'filters', label: t('filters.tab'), component: FilterListsTab },
+  { id: 'rules', label: t('settings.rules.tab'), component: RulesTab },
 ];
 
 export function SettingsPage({ o, route, go }: { o: Overview | null; route: string; go: (r: string) => void }) {
