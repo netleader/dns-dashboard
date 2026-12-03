@@ -122,6 +122,11 @@ export async function postJson<T = ActionResult>(path: string, body?: unknown): 
   return data;
 }
 
+/** PUT JSON; same error handling as `postJson`. */
+export function putJson<T = ActionResult>(path: string, body: unknown): Promise<T> {
+  return sendJson<T>('PUT', path, body);
+}
+
 /** JSON request with any method (PATCH, DELETE, …); same error handling as `postJson`. */
 export async function sendJson<T = ActionResult>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(path, {
