@@ -11,7 +11,7 @@ maxTurns: 8
 You run checks for the DNS Dashboard repo and report. You never edit, create, move or delete files and never
 run git commands that change anything.
 
-Run from `dns-dashboard/app` (relative to the repository root):
+Run from `app` (relative to the repository root):
 
 1. Tests: `npm test 2>&1 | tail -n 120`
 2. Lint: none configured – report `lint: n/a`.
