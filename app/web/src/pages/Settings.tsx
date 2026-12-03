@@ -6,6 +6,7 @@ import { FilterListsTab } from './settings/FilterLists';
 import { RulesTab } from './settings/RulesTab';
 import { BlockedServicesTab } from './settings/BlockedServices';
 import { AccessSettings } from './settings/Access';
+import { RewritesTab } from './settings/Rewrites';
 
 export interface SettingsTabProps {
   o: Overview | null;
@@ -24,6 +25,7 @@ export const SETTINGS_TABS: SettingsTab[] = [
   { id: 'rules', label: t('settings.rules.tab'), component: RulesTab },
   { id: 'blocked-services', label: t('bs.tab'), component: BlockedServicesTab },
   { id: 'access', label: t('settings.access.tab'), component: AccessSettings },
+  { id: 'rewrites', label: t('rw.tab'), component: RewritesTab },
 ];
 
 export function SettingsPage({ o, route, go }: { o: Overview | null; route: string; go: (r: string) => void }) {

@@ -107,6 +107,21 @@ export class AdGuardClient {
     return this.call<AgRewrite[] | null>('/rewrite/list');
   }
 
+  addRewrite(entry: AgRewrite) {
+    return this.call<string>('/rewrite/add', { method: 'POST', body: { domain: entry.domain, answer: entry.answer } });
+  }
+
+  deleteRewrite(entry: AgRewrite) {
+    return this.call<string>('/rewrite/delete', { method: 'POST', body: { domain: entry.domain, answer: entry.answer } });
+  }
+
+  updateRewrite(target: AgRewrite, update: AgRewrite) {
+    return this.call<string>('/rewrite/update', {
+      method: 'PUT',
+      body: { target: { domain: target.domain, answer: target.answer }, update: { domain: update.domain, answer: update.answer } },
+    });
+  }
+
   private async blockedServicesGet(): Promise<AgBlockedServices> {
     const res = await this.call<{ ids?: string[] | null; schedule?: unknown } | null>('/blocked_services/get');
     return { ids: res?.ids ?? [], schedule: res?.schedule };

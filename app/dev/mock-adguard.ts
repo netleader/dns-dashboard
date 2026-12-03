@@ -109,6 +109,10 @@ class MockAdGuard {
     schedule: { time_zone: 'Local', sat: { start: 9 * HOUR, end: 12 * HOUR } },
   };
   access = { allowed_clients: [] as string[], disallowed_clients: [] as string[], blocked_hosts: ['version.bind', 'id.server', 'hostname.bind'] };
+  rewrites: Array<{ domain: string; answer: string }> = [
+    { domain: 'server.home.arpa', answer: '192.168.1.10' },
+    { domain: 'nas.home.arpa', answer: '192.168.1.60' },
+  ];
   readonly started = Date.now() - rand(2, 9) * 24 * HOUR;
   filters: MockFilter[] = FILTERS.map((f) => ({ ...f, enabled: true, last_updated: new Date(Date.now() - rand(1, 5) * HOUR).toISOString() }));
   whitelistFilters: MockFilter[] = [];
@@ -315,7 +319,26 @@ class MockAdGuard {
       case 'GET /control/safesearch/status':
         return { enabled: false };
       case 'GET /control/rewrite/list':
-        return [{ domain: 'server.home.arpa', answer: '192.168.1.10', enabled: true }, { domain: 'nas.home.arpa', answer: '192.168.1.60', enabled: true }];
+        return this.rewrites.map((r) => ({ ...r, enabled: true }));
+      case 'POST /control/rewrite/add': {
+        const entry = { domain: String(body.domain ?? ''), answer: String(body.answer ?? '') };
+        if (this.rewrites.some((r) => r.domain === entry.domain && r.answer === entry.answer)) return undefined;
+        this.rewrites.push(entry);
+        return 'OK';
+      }
+      case 'POST /control/rewrite/delete': {
+        const before = this.rewrites.length;
+        this.rewrites = this.rewrites.filter((r) => !(r.domain === body.domain && r.answer === body.answer));
+        return this.rewrites.length < before ? 'OK' : undefined;
+      }
+      case 'PUT /control/rewrite/update': {
+        const target = (body.target ?? {}) as Record<string, unknown>;
+        const update = (body.update ?? {}) as Record<string, unknown>;
+        const i = this.rewrites.findIndex((r) => r.domain === target.domain && r.answer === target.answer);
+        if (i < 0) return undefined;
+        this.rewrites[i] = { domain: String(update.domain ?? ''), answer: String(update.answer ?? '') };
+        return 'OK';
+      }
       case 'GET /control/blocked_services/all':
         return {
           blocked_services: SERVICES.map(([id, name, group_id]) => ({ id, name, group_id, icon_svg: SERVICE_ICON, rules: [`||${id}.example^`] })),
@@ -449,6 +472,7 @@ const runSync = () => {
     dns2.whitelistFilters = structuredClone(dns1.whitelistFilters);
     dns2.blockedServices = structuredClone(dns1.blockedServices);
     dns2.access = structuredClone(dns1.access);
+    dns2.rewrites = dns1.rewrites.map((r) => ({ ...r }));
     syncCount++;
     syncRunning = false;
   }, 1500);
