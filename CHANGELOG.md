@@ -1,5 +1,7 @@
 # Changelog
 
+From 1.0.0 on, release notes are generated automatically and live in [GitHub Releases](https://github.com/netleader/dns-dashboard/releases). The history below is kept as is.
+
 ## 1.0.0
 
 First standalone release: the project is no longer a Home Assistant app but a plain Docker image.
