@@ -1,0 +1,199 @@
+import { readFileSync } from 'node:fs';
+import { redactUrl } from './redact.ts';
+
+export interface ServerConfig {
+  id: string;
+  name: string;
+  url: string;
+  username?: string;
+  password?: string;
+  color: string;
+  /** Address used for the port-53 probe; defaults to the URL's host. */
+  dnsAddress?: string;
+}
+
+export interface SyncConfig {
+  url: string;
+  username?: string;
+  password?: string;
+}
+
+export interface AppConfig {
+  servers: ServerConfig[];
+  sync?: SyncConfig;
+  /** 'auto' = take the origin from AdGuard Home Sync, otherwise a server id. */
+  origin: string;
+  pollInterval: number;
+  querylogPollInterval: number;
+  historyRawDays: number;
+  historyHourlyDays: number;
+  dnsProbeDomain: string;
+  /** Seconds between port-53 probes. Every probe is a real query and shows up in AdGuard's log. */
+  dnsProbeInterval: number;
+  dataDir: string;
+  port: number;
+  /** Optional built-in Basic Auth for the whole dashboard. */
+  auth?: { username: string; password: string };
+  logLevel: string;
+}
+
+const DEFAULT_COLORS = ['#199e70', '#9085e9', '#e66767', '#c98500'];
+const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'];
+
+interface Raw {
+  value: string;
+  /** True if the value was read from a `<VAR>_FILE`; such values are never echoed in error messages. */
+  fromFile: boolean;
+}
+
+/**
+ * Builds the configuration from environment variables only. Every variable also accepts `<VAR>_FILE`
+ * (path to a file holding the value, e.g. a Docker secret). All problems are collected and thrown as
+ * one Error with one line per problem; messages never contain passwords or file contents.
+ */
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const errors: string[] = [];
+
+  /** Reads a variable (or its _FILE variant). Unset or blank means undefined. */
+  const read = (name: string): Raw | undefined => {
+    const inline = env[name];
+    const file = env[`${name}_FILE`];
+    const hasInline = inline !== undefined && inline.trim() !== '';
+    const hasFile = file !== undefined && file.trim() !== '';
+    if (hasInline && hasFile) {
+      errors.push(`${name} and ${name}_FILE are both set; use only one`);
+      return undefined;
+    }
+    if (hasFile) {
+      try {
+        const content = readFileSync(file, 'utf8').trim();
+        return content === '' ? undefined : { value: content, fromFile: true };
+      } catch {
+        errors.push(`${name}_FILE: cannot read file "${file}"`);
+        return undefined;
+      }
+    }
+    return hasInline ? { value: inline.trim(), fromFile: false } : undefined;
+  };
+
+  const str = (name: string): string | undefined => read(name)?.value;
+
+  /** Shows a value in an error message unless it came from a file. */
+  const shown = (raw: Raw) => (raw.fromFile ? '(value from file)' : `"${raw.value}"`);
+
+  const url = (name: string): string | undefined => {
+    const raw = read(name);
+    if (!raw) return undefined;
+    let ok = false;
+    try {
+      const u = new URL(raw.value);
+      ok = u.protocol === 'http:' || u.protocol === 'https:';
+    } catch {
+      // handled below
+    }
+    if (!ok) {
+      const display = raw.fromFile ? '(value from file)' : `"${redactUrl(raw.value)}"`;
+      errors.push(`${name}: invalid URL ${display} (only http: and https: URLs are allowed)`);
+      return undefined;
+    }
+    return raw.value.replace(/\/+$/, '');
+  };
+
+  const int = (name: string, def: number, min: number, max: number): number => {
+    const raw = read(name);
+    if (!raw) return def;
+    const n = Number(raw.value);
+    if (!/^[+-]?\d+$/.test(raw.value) || !Number.isInteger(n) || n < min || n > max) {
+      errors.push(`${name}: invalid value ${shown(raw)}, expected an integer between ${min} and ${max}`);
+      return def;
+    }
+    return n;
+  };
+
+  /** Username and password must come together. */
+  const credentials = (userVar: string, passVar: string) => {
+    const username = str(userVar);
+    const password = str(passVar);
+    if ((username === undefined) !== (password === undefined)) {
+      errors.push(`${userVar} and ${passVar} must be set together`);
+    }
+    return { username, password };
+  };
+
+  // Servers: DNS1..DNS4, no gaps.
+  const servers: ServerConfig[] = [];
+  const isSet = (name: string) => (env[name] ?? '').trim() !== '' || (env[`${name}_FILE`] ?? '').trim() !== '';
+  const highest = [1, 2, 3, 4].filter((n) => isSet(`DNS${n}_URL`)).pop() ?? 0;
+  for (let n = 1; n <= Math.max(highest, 1); n++) {
+    const before = errors.length;
+    if (!isSet(`DNS${n}_URL`)) {
+      errors.push(
+        n === 1
+          ? 'DNS1_URL is required (URL of the first AdGuard Home server)'
+          : `DNS${n}_URL is required because DNS${highest}_URL is set (no gaps allowed)`,
+      );
+      continue;
+    }
+    const u = url(`DNS${n}_URL`);
+    const { username, password } = credentials(`DNS${n}_USERNAME`, `DNS${n}_PASSWORD`);
+    const name = str(`DNS${n}_NAME`) ?? `DNS${n}`;
+    const color = str(`DNS${n}_COLOR`) ?? DEFAULT_COLORS[(n - 1) % DEFAULT_COLORS.length];
+    const dnsAddress = str(`DNS${n}_DNS_ADDRESS`);
+    if (u === undefined || errors.length > before) continue;
+    servers.push({ id: `dns${n}`, name, url: u, username, password, color, dnsAddress });
+  }
+
+  let sync: SyncConfig | undefined;
+  const syncUrl = url('SYNC_URL');
+  const syncCreds = credentials('SYNC_USERNAME', 'SYNC_PASSWORD');
+  if (syncUrl) sync = { url: syncUrl, username: syncCreds.username, password: syncCreds.password };
+
+  const originRaw = read('ORIGIN');
+  const origin = originRaw?.value ?? 'auto';
+  const serverIds = Array.from({ length: Math.max(highest, 1) }, (_, i) => `dns${i + 1}`);
+  if (originRaw && origin !== 'auto' && !serverIds.includes(origin)) {
+    const ids = ['auto', ...serverIds].join(', ');
+    errors.push(`ORIGIN: invalid value ${shown(originRaw)}, expected one of: ${ids}`);
+  }
+
+  const pollInterval = int('POLL_INTERVAL', 10, 3, 300);
+  const querylogPollInterval = int('QUERYLOG_POLL_INTERVAL', 5, 2, 300);
+  const historyRawDays = int('HISTORY_RAW_DAYS', 7, 1, 90);
+  const historyHourlyDays = int('HISTORY_HOURLY_DAYS', 365, 7, 1825);
+  const dnsProbeInterval = int('DNS_PROBE_INTERVAL', 60, 10, 3600);
+  const port = int('PORT', 8099, 1, 65535);
+
+  const authCreds = credentials('AUTH_USERNAME', 'AUTH_PASSWORD');
+  const auth =
+    authCreds.username !== undefined && authCreds.password !== undefined
+      ? { username: authCreds.username, password: authCreds.password }
+      : undefined;
+
+  const levelRaw = read('LOG_LEVEL');
+  let logLevel = 'warn';
+  if (levelRaw) {
+    if (LOG_LEVELS.includes(levelRaw.value)) logLevel = levelRaw.value;
+    else errors.push(`LOG_LEVEL: invalid value ${shown(levelRaw)}, expected one of: ${LOG_LEVELS.join(', ')}`);
+  }
+
+  const dnsProbeDomain = str('DNS_PROBE_DOMAIN') ?? 'example.com';
+  const dataDir = str('DATA_DIR') ?? './.data';
+
+  if (errors.length > 0) throw new Error(errors.join('\n'));
+
+  return {
+    servers,
+    sync,
+    origin,
+    pollInterval,
+    querylogPollInterval,
+    historyRawDays,
+    historyHourlyDays,
+    dnsProbeDomain,
+    dnsProbeInterval,
+    dataDir,
+    port,
+    auth,
+    logLevel,
+  };
+}

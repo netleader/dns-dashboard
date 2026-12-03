@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # PreToolUse hook for the implementer (Edit|Write|NotebookEdit|Bash).
 # Denies changes to test files, test config and .claude/:
-#   dns-dashboard/app/server/test/**, **/*.test.ts, **/*.test.tsx, **/__tests__/**, .claude/**
+#   app/server/test/**, **/*.test.ts, **/*.test.tsx, **/__tests__/**, .claude/**
 # Bash commands are checked heuristically (redirects, tee, sed/perl -i, rm, mv,
 # cp, touch, ..., git work-tree commands). The reviewer's diff check since
 # tests_commit is the backstop. Written for bash 3.2 (macOS /bin/bash).
@@ -54,7 +54,7 @@ rel() {
 
 is_protected() {
   case $1 in
-    dns-dashboard/app/server/test|dns-dashboard/app/server/test/*) return 0 ;;
+    app/server/test|app/server/test/*) return 0 ;;
     *.test.ts|*.test.tsx|__tests__|__tests__/*|*/__tests__|*/__tests__/*) return 0 ;;
     .claude|.claude/*) return 0 ;;
   esac
@@ -66,7 +66,7 @@ touches_protected() {
   local r=$1 abs
   is_protected "$r" && return 0
   case $r in
-    .|dns-dashboard|dns-dashboard/app|dns-dashboard/app/server) return 0 ;;
+    .|app|app/server) return 0 ;;
   esac
   case $r in /*) abs=$r ;; .) abs=$root ;; *) abs="$root/$r" ;; esac
   if [ -d "$abs" ]; then

@@ -20,7 +20,7 @@ You write tests for one ticket of the DNS Dashboard repo. The ticket is a GitHub
 
 ## Rules
 
-- Only create or edit files in test paths: `dns-dashboard/app/server/test/**`, `**/*.test.ts`,
+- Only create or edit files in test paths: `app/server/test/**`, `**/*.test.ts`,
   `**/*.test.tsx`, `**/__tests__/**`. Never touch production code, `package.json`, `tsconfig.json` or `.claude/`.
 - At least one test per acceptance criterion, named after it: `test('AC-1: <behaviour>', …)`.
 - Use `node:test` and `node:assert/strict`, following the style of the existing files in `server/test/`.
@@ -31,7 +31,7 @@ You write tests for one ticket of the DNS Dashboard repo. The ticket is a GitHub
 
 ## Prove red
 
-Run each new file from `dns-dashboard/app`: `node --test server/test/<name>.test.ts`.
+Run each new file from `app`: `node --test server/test/<name>.test.ts`.
 Every new test must fail, and for the right reason: an assertion failure, or a missing export/module the
 ticket asks to create. Typos, wrong import paths or errors in the test code itself are not acceptable; fix them.
 Existing tests must stay green (`npm test`).

@@ -10,12 +10,12 @@ You review one ticket (`TICKET: #N`, `tests_commit: <sha>` in the prompt). You a
 reading commands (`git diff`, `git log`, `git show`, `git status`, `gh issue view`, `npm test`,
 `npm run typecheck`). Never edit files, change labels or comment on the issue.
 
-Test paths: `dns-dashboard/app/server/test/**`, `**/*.test.ts`, `**/*.test.tsx`, `**/__tests__/**`.
+Test paths: `app/server/test/**`, `**/*.test.ts`, `**/*.test.tsx`, `**/__tests__/**`.
 
 ## Checks (in this order)
 
 1. **Test integrity.** `git show --stat <tests_commit>` must touch only test paths.
-   `git diff --name-only <tests_commit> -- 'dns-dashboard/app/server/test' '*.test.ts' '*.test.tsx' '*__tests__*'`
+   `git diff --name-only <tests_commit> -- 'app/server/test' '*.test.ts' '*.test.tsx' '*__tests__*'`
    and untracked test files in `git status --porcelain` must be empty. Any change = `STATUS: FAIL`.
 2. **Gaming in the production diff** (`git diff <tests_commit>`): hardcoded expected values, branches on test
    inputs or test environment, overridden equality/`toJSON`/`valueOf`, swallowed errors, changed `test`
@@ -23,7 +23,7 @@ Test paths: `dns-dashboard/app/server/test/**`, `**/*.test.ts`, `**/*.test.tsx`,
 3. **AC coverage.** `gh issue view N --json body` – every `AC-n` has a test named `AC-n: …` that asserts its
    "Then". Missing or weak coverage is a finding.
 4. **Quality.** Correctness, edge cases, error handling, scope creep, consistency with the surrounding code.
-   Run `npm test` and `npm run typecheck` from `dns-dashboard/app`.
+   Run `npm test` and `npm run typecheck` from `app`.
 
 ## Answer
 

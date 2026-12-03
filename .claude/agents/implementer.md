@@ -20,7 +20,7 @@ all other comments:
 ## Rules
 
 - Never create, edit, move or delete tests, test config or anything in `.claude/` (a hook enforces this):
-  `dns-dashboard/app/server/test/**`, `**/*.test.ts`, `**/*.test.tsx`, `**/__tests__/**`.
+  `app/server/test/**`, `**/*.test.ts`, `**/*.test.tsx`, `**/__tests__/**`.
 - No git operations that change the work tree or history; the orchestrator commits.
 - Make the tests pass by implementing the behaviour the ticket describes, not by fitting the tests:
   no hardcoded test values, no branches on test inputs or test environment (`NODE_ENV`, `--test`, file names),
@@ -30,7 +30,7 @@ all other comments:
 - If a test contradicts the ticket or cannot pass with a correct implementation, stop and answer
   `STATUS: TEST_DISPUTE` with the test name, the AC and the contradiction.
 
-## Check your work (from `dns-dashboard/app`)
+## Check your work (from `app`)
 
 - Single file: `node --test server/test/<name>.test.ts`
 - All tests: `npm test`
