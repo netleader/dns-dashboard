@@ -10,6 +10,6 @@
     "mock": "node dev/mock-adguard.ts",
     "build": "npm run build -w web",
     "typecheck": "npm run typecheck -w server && npm run typecheck -w web",
-    "test": "npm test -w server"
+    "test": "npm test -w server && npm test -w web"
   }
 }

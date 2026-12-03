@@ -27,6 +27,11 @@ const en = {
   'nav.log': 'Query log',
   'nav.clients': 'Clients',
   'nav.servers': 'Servers & sync',
+  'nav.settings': 'Settings',
+
+  // Settings
+  'settings.tabs': 'Settings areas',
+  'settings.empty': 'No settings areas available yet.',
   'common.close': 'Close',
   'common.loading': 'loading …',
   'common.none': 'No entries',
@@ -380,6 +385,10 @@ const de: Record<Key, string> = {
   'nav.log': 'Query-Log',
   'nav.clients': 'Clients',
   'nav.servers': 'Server & Sync',
+  'nav.settings': 'Einstellungen',
+
+  'settings.tabs': 'Einstellungsbereiche',
+  'settings.empty': 'Noch keine Einstellungsbereiche verfügbar.',
   'common.close': 'Schließen',
   'common.loading': 'lädt …',
   'common.none': 'Keine Einträge',

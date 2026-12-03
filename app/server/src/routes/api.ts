@@ -6,6 +6,7 @@ import { errorMessage } from '../http.ts';
 import { type Overview, type OverviewBuilder, clientNameResolver, serverSummary } from '../overview.ts';
 import type { Poller, ServerState } from '../poller.ts';
 import { type LogEntry, filterListNames, normalizeItem } from '../querylog.ts';
+import { type SettingsWrite, applySettingsWrite, replySettingsWrite, settleWrites } from '../settings/write.ts';
 
 const RESPONSE_STATUSES = new Set([
   'all',
@@ -43,16 +44,9 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
   const listNames = () => new Map(poller.servers.map((s) => [s.cfg.id, filterListNames(s.filtering)]));
   const nameOf = () => clientNameResolver(poller.servers, d.stats.knownClientNames());
 
-  /** Runs fn on every reachable server in parallel and reports per-server results. */
-  async function onServers(targets: ServerState[], fn: (s: ServerState) => Promise<unknown>) {
-    const res = await Promise.allSettled(targets.map(fn));
-    return targets.map((s, i) => ({
-      server: s.cfg.id,
-      name: s.cfg.name,
-      ok: res[i].status === 'fulfilled',
-      error: res[i].status === 'rejected' ? errorMessage((res[i] as PromiseRejectedResult).reason) : undefined,
-    }));
-  }
+  /** Settings routes: applies the write, answers over HTTP and refreshes the overview on success. */
+  const settingsWrite = (reply: FastifyReply, write: SettingsWrite) =>
+    replySettingsWrite(reply, poller, write, { refresh: d.refresh });
 
   async function finish(reply: FastifyReply, body: object) {
     await d.refresh().catch(() => undefined);
@@ -284,16 +278,16 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
     if (durationMs !== undefined && (durationMs < 1000 || durationMs > 24 * 3600_000)) {
       return reply.code(400).send({ error: 'Invalid duration' });
     }
-    const results = await onServers(poller.servers, (s) => s.client.setProtection(enabled, durationMs));
+    const results = await settleWrites(poller.servers, (s) => s.client.setProtection(enabled, durationMs));
     return finish(reply, { results });
   });
 
   app.post('/api/actions/cache-clear', async (_req, reply) =>
-    finish(reply, { results: await onServers(poller.servers, (s) => s.client.clearCache()) }),
+    finish(reply, { results: await settleWrites(poller.servers, (s) => s.client.clearCache()) }),
   );
 
   app.post('/api/actions/filters-refresh', async (_req, reply) =>
-    finish(reply, { results: await onServers(poller.servers, (s) => s.client.refreshFilters()) }),
+    finish(reply, { results: await settleWrites(poller.servers, (s) => s.client.refreshFilters()) }),
   );
 
   app.post('/api/actions/sync', async (_req, reply) => {
@@ -321,20 +315,7 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
     };
 
     // With AdGuard Home Sync, write to the origin only and let sync distribute the change.
-    const origin = poller.server(poller.originId())!;
-    const targets = poller.sync.configured ? [origin] : poller.servers;
-    const results = await onServers(targets, apply);
-    let synced = false;
-    let syncError: string | undefined;
-    if (poller.sync.configured && results[0].ok) {
-      try {
-        await poller.triggerSync();
-        synced = true;
-      } catch (err) {
-        syncError = errorMessage(err);
-      }
-    }
-    return finish(reply, { results, synced, syncError: syncError ?? null });
+    return finish(reply, await applySettingsWrite(poller, apply));
   });
 }
 
