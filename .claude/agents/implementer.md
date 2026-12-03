@@ -1,6 +1,6 @@
 ---
 name: implementer
-description: Implements production code for an approved DNS Dashboard ticket until its committed tests pass. Never touches tests. Use for the implement step of the ticket workflow.
+description: Implements production code for a DNS Dashboard ticket until its committed tests pass. Never touches tests. Use for the implement step of the ticket workflow.
 tools: Read, Grep, Glob, Write, Edit, Bash
 model: sonnet
 effort: medium
