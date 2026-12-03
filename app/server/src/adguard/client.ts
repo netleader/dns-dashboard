@@ -12,9 +12,12 @@ import type {
   AgFilterSet,
   AgFilterStatus,
   AgQueryLog,
+  AgQuerylogConfig,
   AgRewrite,
   AgSchedule,
+  AgSafeSearch,
   AgStats,
+  AgStatsConfig,
   AgStatus,
   AgVersionInfo,
 } from './types.ts';
@@ -101,6 +104,14 @@ export class AdGuardClient {
 
   safesearch() {
     return this.call<{ enabled: boolean } & Record<string, boolean>>('/safesearch/status');
+  }
+
+  querylogConfig() {
+    return this.call<AgQuerylogConfig>('/querylog/config');
+  }
+
+  statsConfig() {
+    return this.call<AgStatsConfig>('/stats/config');
   }
 
   rewrites() {
@@ -206,5 +217,33 @@ export class AdGuardClient {
 
   setFilterUrl(body: AgFilterSet) {
     return this.call<string>('/filtering/set_url', { method: 'POST', body, timeoutMs: 60000 });
+  }
+
+  setSafebrowsing(enabled: boolean) {
+    return this.call<string>(`/safebrowsing/${enabled ? 'enable' : 'disable'}`, { method: 'POST' });
+  }
+
+  setParental(enabled: boolean) {
+    return this.call<string>(`/parental/${enabled ? 'enable' : 'disable'}`, { method: 'POST' });
+  }
+
+  /** Expects the complete settings object (global flag plus every engine). */
+  setSafesearch(settings: AgSafeSearch) {
+    return this.call<string>('/safesearch/settings', { method: 'PUT', body: settings });
+  }
+
+  /** `interval`: filter update interval in hours. */
+  setFilteringConfig(config: { enabled: boolean; interval: number }) {
+    return this.call<string>('/filtering/config', { method: 'POST', body: { enabled: config.enabled, interval: config.interval } });
+  }
+
+  /** Expects the complete config object. */
+  setQuerylogConfig(config: AgQuerylogConfig) {
+    return this.call<string>('/querylog/config/update', { method: 'PUT', body: config });
+  }
+
+  /** Expects the complete config object. */
+  setStatsConfig(config: AgStatsConfig) {
+    return this.call<string>('/stats/config/update', { method: 'PUT', body: config });
   }
 }

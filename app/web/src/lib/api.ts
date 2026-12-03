@@ -6,8 +6,9 @@ import type { DriftArea, DriftReport } from '../../../server/src/drift.ts';
 import type { Overview } from '../../../server/src/overview.ts';
 import type { LogEntry } from '../../../server/src/querylog.ts';
 import type { BlockedService } from '../../../server/src/settings/blocked-services.ts';
+import type { GeneralPatch, GeneralSettings } from '../../../server/src/settings/general.ts';
 
-export type { AgSchedule, AgWeekday, Alert, BlockedService, DriftArea, DriftReport, LogEntry, Overview };
+export type { AgSchedule, AgWeekday, Alert, BlockedService, DriftArea, DriftReport, GeneralPatch, GeneralSettings, LogEntry, Overview };
 export type StatsBundle = ReturnType<StatsQueries['bundle']> & { range: RangeKey };
 export type ServerSummary = Overview['servers'][number];
 export type TopEntry = StatsBundle['topDomains'][number];
@@ -121,15 +122,8 @@ export async function getJson<T>(path: string, signal?: AbortSignal): Promise<T>
   return res.json() as Promise<T>;
 }
 
-export async function postJson<T = ActionResult>(path: string, body?: unknown): Promise<T> {
-  const res = await fetch(path, {
-    method: 'POST',
-    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
-  if (!res.ok) throw new ApiError(data.error ?? res.statusText);
-  return data;
+export function postJson<T = ActionResult>(path: string, body?: unknown): Promise<T> {
+  return sendJson<T>('POST', path, body);
 }
 
 /** PUT JSON; same error handling as `postJson`. */

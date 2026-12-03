@@ -10,6 +10,7 @@ import { parseUserRules } from '../settings/rules.ts';
 import { parseIds, parseSchedule, serviceCatalogue } from '../settings/blocked-services.ts';
 import { accessLists, parseAccessBody } from '../settings/access.ts';
 import { parseRewrite } from '../settings/rewrites.ts';
+import { applyGeneral, parseGeneralPatch, readGeneral } from '../settings/general.ts';
 import { type SettingsWrite, applySettingsWrite, replySettingsWrite, settleWrites } from '../settings/write.ts';
 
 const RESPONSE_STATUSES = new Set([
@@ -422,6 +423,22 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
     const entry = parseRewrite(req.body);
     if (!entry) return reply.code(400).send({ error: 'Invalid domain or answer' });
     return settingsWrite(reply, (s) => s.client.deleteRewrite(entry));
+  });
+
+  // ---- Settings: general ---------------------------------------------------
+
+  app.get('/api/settings/general', async (_req, reply) => {
+    try {
+      return await readGeneral(poller.server(poller.originId())!.client);
+    } catch (err) {
+      return reply.code(502).send({ error: errorMessage(err) });
+    }
+  });
+
+  app.put('/api/settings/general', async (req, reply) => {
+    const parsed = parseGeneralPatch(req.body);
+    if ('error' in parsed) return reply.code(400).send({ error: parsed.error });
+    return settingsWrite(reply, (s) => applyGeneral(s.client, parsed.patch));
   });
 
   // ---- Actions -------------------------------------------------------------

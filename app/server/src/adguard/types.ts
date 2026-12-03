@@ -201,3 +201,29 @@ export interface AgCheckHost {
   rules?: Array<{ filter_list_id: number; text: string }>;
   service_name?: string;
 }
+
+export interface AgSafeSearch {
+  enabled: boolean;
+  bing: boolean;
+  duckduckgo: boolean;
+  ecosia: boolean;
+  google: boolean;
+  pixabay: boolean;
+  yandex: boolean;
+  youtube: boolean;
+}
+
+/** GET /control/querylog/config; `interval` in milliseconds. */
+export interface AgQuerylogConfig {
+  enabled: boolean;
+  interval: number;
+  anonymize_client_ip: boolean;
+  ignored: string[] | null;
+}
+
+/** GET /control/stats/config; `interval` in milliseconds. */
+export interface AgStatsConfig {
+  enabled: boolean;
+  interval: number;
+  ignored: string[] | null;
+}
