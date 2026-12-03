@@ -8,6 +8,7 @@ import type { Poller, ServerState } from '../poller.ts';
 import { type LogEntry, filterListNames, normalizeItem } from '../querylog.ts';
 import { parseUserRules } from '../settings/rules.ts';
 import { parseIds, parseSchedule, serviceCatalogue } from '../settings/blocked-services.ts';
+import { accessLists, parseAccessBody } from '../settings/access.ts';
 import { type SettingsWrite, applySettingsWrite, replySettingsWrite, settleWrites } from '../settings/write.ts';
 
 const RESPONSE_STATUSES = new Set([
@@ -372,6 +373,22 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
     if (unknown.length) return reply.code(400).send({ error: `Unknown service ids: ${unknown.join(', ')}` });
 
     return settingsWrite(reply, (s) => s.client.updateBlockedServices(ids.ids, schedule.schedule));
+  });
+
+  // ---- Settings: access lists ----------------------------------------------
+
+  app.get('/api/settings/access', async (_req, reply) => {
+    try {
+      return accessLists(await poller.server(poller.originId())!.client.accessList());
+    } catch (err) {
+      return reply.code(502).send({ error: errorMessage(err) });
+    }
+  });
+
+  app.put('/api/settings/access', async (req, reply) => {
+    const parsed = parseAccessBody(req.body);
+    if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+    return settingsWrite(reply, (s) => s.client.setAccessList(parsed.lists));
   });
 
   // ---- Actions -------------------------------------------------------------

@@ -153,6 +153,10 @@ export class AdGuardClient {
     return this.call<AgAccessList>('/access/list');
   }
 
+  setAccessList(lists: AgAccessList) {
+    return this.call<string>('/access/set', { method: 'POST', body: lists });
+  }
+
   checkHost(name: string) {
     return this.call<AgCheckHost>(`/filtering/check_host?name=${encodeURIComponent(name)}`);
   }
