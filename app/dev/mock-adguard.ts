@@ -113,6 +113,15 @@ class MockAdGuard {
     { domain: 'server.home.arpa', answer: '192.168.1.10' },
     { domain: 'nas.home.arpa', answer: '192.168.1.60' },
   ];
+  // General settings (in-memory, editable via the settings endpoints).
+  general = {
+    safebrowsing: true,
+    parental: false,
+    safesearch: { enabled: false, bing: true, duckduckgo: true, ecosia: true, google: true, pixabay: true, yandex: true, youtube: true },
+    filtering: { enabled: true, interval: 24 },
+    querylog: { enabled: true, interval: 7 * 24 * HOUR, anonymize_client_ip: false, ignored: [] as string[] },
+    stats: { enabled: true, interval: 24 * HOUR, ignored: [] as string[] },
+  };
   readonly started = Date.now() - rand(2, 9) * 24 * HOUR;
   filters: MockFilter[] = FILTERS.map((f) => ({ ...f, enabled: true, last_updated: new Date(Date.now() - rand(1, 5) * HOUR).toISOString() }));
   whitelistFilters: MockFilter[] = [];
@@ -283,8 +292,7 @@ class MockAdGuard {
         return this.querylog(url.searchParams);
       case 'GET /control/filtering/status':
         return {
-          enabled: true,
-          interval: 24,
+          ...this.general.filtering,
           filters: this.filters,
           whitelist_filters: this.whitelistFilters,
           user_rules: this.userRules,
@@ -313,11 +321,35 @@ class MockAdGuard {
       case 'POST /control/version.json':
         return { disabled: false, new_version: this.version === 'v0.107.65' ? 'v0.107.66' : '', can_autoupdate: true };
       case 'GET /control/safebrowsing/status':
-        return { enabled: true };
+        return { enabled: this.general.safebrowsing };
       case 'GET /control/parental/status':
-        return { enabled: false };
+        return { enabled: this.general.parental };
       case 'GET /control/safesearch/status':
-        return { enabled: false };
+        return this.general.safesearch;
+      case 'GET /control/querylog/config':
+        return this.general.querylog;
+      case 'GET /control/stats/config':
+        return this.general.stats;
+      case 'POST /control/safebrowsing/enable':
+      case 'POST /control/safebrowsing/disable':
+        this.general.safebrowsing = url.pathname.endsWith('/enable');
+        return 'OK';
+      case 'POST /control/parental/enable':
+      case 'POST /control/parental/disable':
+        this.general.parental = url.pathname.endsWith('/enable');
+        return 'OK';
+      case 'PUT /control/safesearch/settings':
+        this.general.safesearch = { ...this.general.safesearch, ...body };
+        return 'OK';
+      case 'POST /control/filtering/config':
+        this.general.filtering = { enabled: !!body.enabled, interval: Number(body.interval) };
+        return 'OK';
+      case 'PUT /control/querylog/config/update':
+        this.general.querylog = { ...this.general.querylog, ...body };
+        return 'OK';
+      case 'PUT /control/stats/config/update':
+        this.general.stats = { ...this.general.stats, ...body };
+        return 'OK';
       case 'GET /control/rewrite/list':
         return this.rewrites.map((r) => ({ ...r, enabled: true }));
       case 'POST /control/rewrite/add': {
@@ -473,6 +505,7 @@ const runSync = () => {
     dns2.blockedServices = structuredClone(dns1.blockedServices);
     dns2.access = structuredClone(dns1.access);
     dns2.rewrites = dns1.rewrites.map((r) => ({ ...r }));
+    dns2.general = structuredClone(dns1.general);
     syncCount++;
     syncRunning = false;
   }, 1500);

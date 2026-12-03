@@ -7,6 +7,7 @@ import { RulesTab } from './settings/RulesTab';
 import { BlockedServicesTab } from './settings/BlockedServices';
 import { AccessSettings } from './settings/Access';
 import { RewritesTab } from './settings/Rewrites';
+import { GeneralSettingsTab } from './settings/General';
 
 export interface SettingsTabProps {
   o: Overview | null;
@@ -21,6 +22,7 @@ export interface SettingsTab {
 
 /** Tab registry: each settings area adds exactly one entry here. */
 export const SETTINGS_TABS: SettingsTab[] = [
+  { id: 'general', label: t('settings.general'), component: GeneralSettingsTab },
   { id: 'filters', label: t('filters.tab'), component: FilterListsTab },
   { id: 'rules', label: t('settings.rules.tab'), component: RulesTab },
   { id: 'blocked-services', label: t('bs.tab'), component: BlockedServicesTab },
