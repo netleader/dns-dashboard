@@ -9,6 +9,7 @@ import { AccessSettings } from './settings/Access';
 import { RewritesTab } from './settings/Rewrites';
 import { GeneralSettingsTab } from './settings/General';
 import { DnsSettingsTab } from './settings/DnsSettings';
+import { ClientsTab } from './settings/Clients';
 
 export interface SettingsTabProps {
   o: Overview | null;
@@ -30,6 +31,7 @@ export const SETTINGS_TABS: SettingsTab[] = [
   { id: 'access', label: t('settings.access.tab'), component: AccessSettings },
   { id: 'rewrites', label: t('rw.tab'), component: RewritesTab },
   { id: 'dns', label: t('settings.dns.tab'), component: DnsSettingsTab },
+  { id: 'clients', label: t('pc.tab'), component: ClientsTab },
 ];
 
 export function SettingsPage({ o, route, go }: { o: Overview | null; route: string; go: (r: string) => void }) {

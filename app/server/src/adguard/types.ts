@@ -115,6 +115,16 @@ export interface AgClient {
   upstreams?: string[] | null;
   ignore_querylog?: boolean;
   ignore_statistics?: boolean;
+  safe_search?: AgSafeSearch;
+  blocked_services_schedule?: AgSchedule;
+  upstreams_cache_enabled?: boolean;
+  upstreams_cache_size?: number;
+}
+
+/** Body of POST /control/clients/update: `name` identifies the client, `data` is its full new state. */
+export interface AgClientUpdate {
+  name: string;
+  data: AgClient;
 }
 
 export interface AgAutoClient {
