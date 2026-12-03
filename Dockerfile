@@ -10,7 +10,7 @@ COPY app/web web
 RUN npm run build -w web
 
 FROM node:24.22.3-alpine
-ARG VERSION=1.0.0
+ARG VERSION=0.0.0-dev
 ARG REVISION=unknown
 LABEL org.opencontainers.image.source="https://github.com/netleader/dns-dashboard" \
       org.opencontainers.image.version="${VERSION}" \
@@ -19,7 +19,8 @@ LABEL org.opencontainers.image.source="https://github.com/netleader/dns-dashboar
       org.opencontainers.image.description="Dashboard for two AdGuard Home servers and AdGuard Home Sync"
 ENV NODE_ENV=production \
     DATA_DIR=/data \
-    PORT=8099
+    PORT=8099 \
+    APP_VERSION=${VERSION}
 WORKDIR /app
 COPY app/package.json app/package-lock.json ./
 COPY app/server/package.json server/

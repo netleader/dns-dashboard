@@ -4,6 +4,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    commit-message:
+      prefix: "ci(deps)"
     groups:
       github-actions:
         patterns:
@@ -12,6 +14,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    commit-message:
+      prefix: "fix(deps)"
     ignore:
       - dependency-name: "node"
         update-types:
@@ -20,6 +24,9 @@ updates:
     directory: /app
     schedule:
       interval: weekly
+    commit-message:
+      prefix: "fix(deps)"
+      prefix-development: "chore(deps-dev)"
     ignore:
       - dependency-name: "*"
         update-types:

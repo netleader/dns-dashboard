@@ -86,6 +86,24 @@ docker compose pull && docker compose up -d
 
 Tags: `latest` (newest release), `X.Y` (newest patch of a minor version), `X.Y.Z` (exact release), `edge` (current `main`), `sha-<short>`.
 
+## Releases
+
+Every merge to `main` is released automatically by CI; there are no manual tags. CI looks at all commits since the last `v*` tag, picks the highest bump, creates the GitHub release `vX.Y.Z` (with generated notes) and pushes the image. Pull requests are squash-merged, so the PR title is the commit subject and must follow [Conventional Commits](https://www.conventionalcommits.org/).
+
+| PR title / commit | Release |
+|---|---|
+| `feat!: …`, `fix(api)!: …`, or a body line `BREAKING CHANGE: …` | major |
+| `feat: …` | minor |
+| `fix: …`, `perf: …`, `revert: …`, `deps: …` | patch |
+| `chore: …`, `docs: …`, `ci: …`, `test: …`, `refactor: …`, `build: …`, `style: …` | no release |
+| any other title | patch |
+
+The highest bump since the last tag wins; merge commits are ignored. Dependabot titles are prefixed (`fix(deps)`, `chore(deps-dev)`, `ci(deps)`), so runtime dependency updates release a patch and the rest do not.
+
+Rerunning a failed `main` run reuses the release already created for that commit instead of creating another one.
+
+Image tags: `X.Y.Z`, `X.Y` and `latest` for each release, `edge` for the current `main`, `sha-<short>` for every build.
+
 ## Migrating from releases before 1.0.0
 
 Earlier releases (0.x) were a Home Assistant app configured through its options. Configuration is now environment-only. Renamed variables: `DNS{n}_USER` → `DNS{n}_USERNAME`, `DNS{n}_PASS` → `DNS{n}_PASSWORD`, `SYNC_USER` → `SYNC_USERNAME`, `SYNC_PASS` → `SYNC_PASSWORD`. Copy `history.db` into the new `/data` volume to keep the history.

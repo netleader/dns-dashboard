@@ -14,7 +14,7 @@ import { registerApi } from './routes/api.ts';
 import { registerSecurity } from './security.ts';
 import { registerStatic } from './static.ts';
 
-const version: string = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version;
+const version: string = process.env.APP_VERSION || JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version;
 
 let config: AppConfig;
 try {
