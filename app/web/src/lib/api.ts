@@ -113,7 +113,15 @@ export interface BlockedServicesSettings {
   schedule: AgSchedule | null;
 }
 
-export class ApiError extends Error {}
+export class ApiError extends Error {
+  /** Parsed JSON error body, when the server sent one. */
+  readonly data?: unknown;
+
+  constructor(message: string, data?: unknown) {
+    super(message);
+    this.data = data;
+  }
+}
 
 /** All URLs are relative so they also resolve below a reverse proxy path prefix. */
 export async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
@@ -139,7 +147,7 @@ export async function sendJson<T = ActionResult>(method: string, path: string, b
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   const data = (await res.json().catch(() => ({}))) as T & { error?: string };
-  if (!res.ok) throw new ApiError(data.error ?? res.statusText);
+  if (!res.ok) throw new ApiError(data.error ?? res.statusText, data);
   return data;
 }
 

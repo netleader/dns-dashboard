@@ -6,6 +6,7 @@ import type {
   AgBlockedServicesAll,
   AgCheckHost,
   AgClients,
+  AgDnsConfig,
   AgDnsInfo,
   AgFilterAdd,
   AgFilterRemove,
@@ -19,6 +20,8 @@ import type {
   AgStats,
   AgStatsConfig,
   AgStatus,
+  AgUpstreamTestRequest,
+  AgUpstreamTestResult,
   AgVersionInfo,
 } from './types.ts';
 
@@ -245,5 +248,15 @@ export class AdGuardClient {
   /** Expects the complete config object. */
   setStatsConfig(config: AgStatsConfig) {
     return this.call<string>('/stats/config/update', { method: 'PUT', body: config });
+  }
+
+  /** Partial update: only the given fields change. */
+  setDnsConfig(body: AgDnsConfig) {
+    return this.call<string>('/dns_config', { method: 'POST', body });
+  }
+
+  /** Upstream tests can take a while (AdGuard queries every upstream). */
+  testUpstreamDns(body: AgUpstreamTestRequest) {
+    return this.call<AgUpstreamTestResult>('/test_upstream_dns', { method: 'POST', body, timeoutMs: 30000 });
   }
 }
