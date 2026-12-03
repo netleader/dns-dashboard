@@ -1,6 +1,6 @@
 ---
 name: Ticket
-about: Ticket for the TDD agent workflow (approve by adding the "approved" label)
+about: Ticket for the TDD agent workflow
 title: ""
 labels: ["status:draft"]
 ---
