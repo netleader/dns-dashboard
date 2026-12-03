@@ -11,6 +11,7 @@ import { parseIds, parseSchedule, serviceCatalogue } from '../settings/blocked-s
 import { accessLists, parseAccessBody } from '../settings/access.ts';
 import { parseRewrite } from '../settings/rewrites.ts';
 import { applyGeneral, parseGeneralPatch, readGeneral } from '../settings/general.ts';
+import { registerDnsSettings } from '../settings/dns.ts';
 import { type SettingsWrite, applySettingsWrite, replySettingsWrite, settleWrites } from '../settings/write.ts';
 
 const RESPONSE_STATUSES = new Set([
@@ -488,6 +489,10 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
     // With AdGuard Home Sync, write to the origin only and let sync distribute the change.
     return finish(reply, await applySettingsWrite(poller, apply));
   });
+
+  // ---- Settings ------------------------------------------------------------
+
+  registerDnsSettings(app, poller, settingsWrite);
 }
 
 /** Filter list sources AdGuard accepts: an http(s) URL or an absolute file path on the server. */

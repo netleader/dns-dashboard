@@ -99,6 +99,50 @@ const SERVICES: Array<[id: string, name: string, group: string]> = [
 ];
 const SERVICE_GROUPS = [...new Set(SERVICES.map(([, , g]) => g))].sort();
 
+/** DNS settings as GET /control/dns_info reports them; changed by POST /control/dns_config. */
+function initialDnsConfig() {
+  return {
+    upstream_dns: [...UPSTREAMS],
+    upstream_mode: 'load_balance',
+    upstream_timeout: 10,
+    bootstrap_dns: ['192.0.2.10', '192.0.2.11'],
+    fallback_dns: [] as string[],
+    local_ptr_upstreams: ['192.0.2.1'],
+    use_private_ptr_resolvers: true,
+    resolve_clients: true,
+    cache_size: 4194304,
+    cache_ttl_min: 0,
+    cache_ttl_max: 0,
+    cache_optimistic: true,
+    ratelimit: 20,
+    ratelimit_subnet_len_ipv4: 24,
+    ratelimit_subnet_len_ipv6: 56,
+    ratelimit_whitelist: [] as string[],
+    blocking_mode: 'default',
+    blocking_ipv4: '',
+    blocking_ipv6: '',
+    blocked_response_ttl: 10,
+    edns_cs_enabled: false,
+    edns_cs_use_custom: false,
+    edns_cs_custom_ip: '',
+    dnssec_enabled: true,
+    disable_ipv6: false,
+  };
+}
+
+/** Like AdGuard's test_upstream_dns: every upstream maps to "OK" or an error. Upstreams containing "fail" fail. */
+function testUpstreams(body: Record<string, unknown>) {
+  const result: Record<string, string> = {};
+  for (const key of ['upstream_dns', 'fallback_dns', 'private_upstream']) {
+    for (const line of Array.isArray(body[key]) ? (body[key] as string[]) : []) {
+      const upstream = line.trim();
+      if (!upstream || upstream.startsWith('#')) continue;
+      result[upstream] = upstream.includes('fail') ? `couldn't communicate with upstream: dial ${upstream}: i/o timeout` : 'OK';
+    }
+  }
+  return result;
+}
+
 class MockAdGuard {
   entries: Entry[] = [];
   protectionEnabled = true;
@@ -122,6 +166,7 @@ class MockAdGuard {
     querylog: { enabled: true, interval: 7 * 24 * HOUR, anonymize_client_ip: false, ignored: [] as string[] },
     stats: { enabled: true, interval: 24 * HOUR, ignored: [] as string[] },
   };
+  dnsConfig = initialDnsConfig();
   readonly started = Date.now() - rand(2, 9) * 24 * HOUR;
   filters: MockFilter[] = FILTERS.map((f) => ({ ...f, enabled: true, last_updated: new Date(Date.now() - rand(1, 5) * HOUR).toISOString() }));
   whitelistFilters: MockFilter[] = [];
@@ -306,18 +351,13 @@ class MockAdGuard {
           auto_clients: CLIENTS.map(([ip, name]) => ({ ip, name, source: 'rDNS' })),
         };
       case 'GET /control/dns_info':
-        return {
-          upstream_dns: UPSTREAMS,
-          bootstrap_dns: ['9.9.9.10', '149.112.112.10'],
-          upstream_mode: 'load_balance',
-          protection_enabled: this.protectionEnabled,
-          blocking_mode: 'default',
-          ratelimit: 20,
-          cache_enabled: true,
-          cache_size: 4194304,
-          cache_optimistic: true,
-          dnssec_enabled: true,
-        };
+        return { ...structuredClone(this.dnsConfig), protection_enabled: this.protectionEnabled, cache_enabled: this.dnsConfig.cache_size > 0 };
+      case 'POST /control/dns_config':
+        // Partial update like AdGuard: only the given fields change.
+        Object.assign(this.dnsConfig, structuredClone(body));
+        return 'OK';
+      case 'POST /control/test_upstream_dns':
+        return testUpstreams(body);
       case 'POST /control/version.json':
         return { disabled: false, new_version: this.version === 'v0.107.65' ? 'v0.107.66' : '', can_autoupdate: true };
       case 'GET /control/safebrowsing/status':
@@ -506,6 +546,7 @@ const runSync = () => {
     dns2.access = structuredClone(dns1.access);
     dns2.rewrites = dns1.rewrites.map((r) => ({ ...r }));
     dns2.general = structuredClone(dns1.general);
+    dns2.dnsConfig = structuredClone(dns1.dnsConfig);
     syncCount++;
     syncRunning = false;
   }, 1500);

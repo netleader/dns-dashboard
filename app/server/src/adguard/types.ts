@@ -146,6 +146,46 @@ export interface AgDnsInfo {
   disable_ipv6?: boolean;
 }
 
+/** Writable DNS settings of POST /control/dns_config (all optional: AdGuard accepts partial updates). */
+export interface AgDnsConfig {
+  upstream_dns?: string[];
+  upstream_mode?: 'load_balance' | 'parallel' | 'fastest_addr';
+  upstream_timeout?: number;
+  bootstrap_dns?: string[];
+  fallback_dns?: string[];
+  local_ptr_upstreams?: string[];
+  use_private_ptr_resolvers?: boolean;
+  resolve_clients?: boolean;
+  cache_size?: number;
+  cache_ttl_min?: number;
+  cache_ttl_max?: number;
+  cache_optimistic?: boolean;
+  ratelimit?: number;
+  ratelimit_subnet_len_ipv4?: number;
+  ratelimit_subnet_len_ipv6?: number;
+  ratelimit_whitelist?: string[];
+  blocking_mode?: 'default' | 'refused' | 'nxdomain' | 'null_ip' | 'custom_ip';
+  blocking_ipv4?: string;
+  blocking_ipv6?: string;
+  blocked_response_ttl?: number;
+  edns_cs_enabled?: boolean;
+  edns_cs_use_custom?: boolean;
+  edns_cs_custom_ip?: string;
+  dnssec_enabled?: boolean;
+  disable_ipv6?: boolean;
+}
+
+/** Body of POST /control/test_upstream_dns. */
+export interface AgUpstreamTestRequest {
+  upstream_dns: string[];
+  bootstrap_dns: string[];
+  fallback_dns: string[];
+  private_upstream: string[];
+}
+
+/** Answer of POST /control/test_upstream_dns: upstream address to "OK" or an error message. */
+export type AgUpstreamTestResult = Record<string, string>;
+
 export interface AgVersionInfo {
   disabled: boolean;
   new_version?: string;
