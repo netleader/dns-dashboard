@@ -162,3 +162,9 @@ export interface FilterListsResponse {
   blocklists: FilterListItem[];
   allowlists: FilterListItem[];
 }
+
+export interface AccessLists {
+  allowed_clients: string[];
+  disallowed_clients: string[];
+  blocked_hosts: string[];
+}

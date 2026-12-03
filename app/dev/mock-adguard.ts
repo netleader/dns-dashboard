@@ -108,6 +108,7 @@ class MockAdGuard {
     ids: ['tiktok'],
     schedule: { time_zone: 'Local', sat: { start: 9 * HOUR, end: 12 * HOUR } },
   };
+  access = { allowed_clients: [] as string[], disallowed_clients: [] as string[], blocked_hosts: ['version.bind', 'id.server', 'hostname.bind'] };
   readonly started = Date.now() - rand(2, 9) * 24 * HOUR;
   filters: MockFilter[] = FILTERS.map((f) => ({ ...f, enabled: true, last_updated: new Date(Date.now() - rand(1, 5) * HOUR).toISOString() }));
   whitelistFilters: MockFilter[] = [];
@@ -329,7 +330,14 @@ class MockAdGuard {
         };
         return 'OK';
       case 'GET /control/access/list':
-        return { allowed_clients: [], disallowed_clients: [], blocked_hosts: ['version.bind', 'id.server', 'hostname.bind'] };
+        return this.access;
+      case 'POST /control/access/set':
+        this.access = {
+          allowed_clients: (body.allowed_clients as string[]) ?? [],
+          disallowed_clients: (body.disallowed_clients as string[]) ?? [],
+          blocked_hosts: (body.blocked_hosts as string[]) ?? [],
+        };
+        return 'OK';
       case 'GET /control/filtering/check_host': {
         const name = url.searchParams.get('name') ?? '';
         const hit = BLOCKED.find(([d]) => name.endsWith(d));
@@ -440,6 +448,7 @@ const runSync = () => {
     dns2.filters = structuredClone(dns1.filters);
     dns2.whitelistFilters = structuredClone(dns1.whitelistFilters);
     dns2.blockedServices = structuredClone(dns1.blockedServices);
+    dns2.access = structuredClone(dns1.access);
     syncCount++;
     syncRunning = false;
   }, 1500);

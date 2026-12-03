@@ -5,6 +5,7 @@ import { t } from '../lib/i18n';
 import { FilterListsTab } from './settings/FilterLists';
 import { RulesTab } from './settings/RulesTab';
 import { BlockedServicesTab } from './settings/BlockedServices';
+import { AccessSettings } from './settings/Access';
 
 export interface SettingsTabProps {
   o: Overview | null;
@@ -22,6 +23,7 @@ export const SETTINGS_TABS: SettingsTab[] = [
   { id: 'filters', label: t('filters.tab'), component: FilterListsTab },
   { id: 'rules', label: t('settings.rules.tab'), component: RulesTab },
   { id: 'blocked-services', label: t('bs.tab'), component: BlockedServicesTab },
+  { id: 'access', label: t('settings.access.tab'), component: AccessSettings },
 ];
 
 export function SettingsPage({ o, route, go }: { o: Overview | null; route: string; go: (r: string) => void }) {
