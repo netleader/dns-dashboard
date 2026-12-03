@@ -1,11 +1,13 @@
 // Response types come straight from the server code (type-only imports, erased at build time).
+import type { AgSchedule, AgWeekday } from '../../../server/src/adguard/types.ts';
 import type { Alert } from '../../../server/src/alerts.ts';
 import type { StatsQueries } from '../../../server/src/db/queries.ts';
 import type { DriftArea, DriftReport } from '../../../server/src/drift.ts';
 import type { Overview } from '../../../server/src/overview.ts';
 import type { LogEntry } from '../../../server/src/querylog.ts';
+import type { BlockedService } from '../../../server/src/settings/blocked-services.ts';
 
-export type { Alert, DriftArea, DriftReport, LogEntry, Overview };
+export type { AgSchedule, AgWeekday, Alert, BlockedService, DriftArea, DriftReport, LogEntry, Overview };
 export type StatsBundle = ReturnType<StatsQueries['bundle']> & { range: RangeKey };
 export type ServerSummary = Overview['servers'][number];
 export type TopEntry = StatsBundle['topDomains'][number];
@@ -100,6 +102,14 @@ export interface ActionResult {
   syncError?: string | null;
   ok?: boolean;
   error?: string;
+}
+
+/** `GET api/settings/blocked-services`: catalogue from the origin plus its current selection and pause schedule. */
+export interface BlockedServicesSettings {
+  services: BlockedService[];
+  groups: string[];
+  ids: string[];
+  schedule: AgSchedule | null;
 }
 
 export class ApiError extends Error {}

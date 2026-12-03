@@ -165,6 +165,31 @@ export interface AgBlockedServices {
   schedule?: unknown;
 }
 
+/** One entry of `GET /control/blocked_services/all`. */
+export interface AgBlockedService {
+  id: string;
+  name: string;
+  icon_svg: string;
+  group_id?: string;
+  rules?: string[];
+}
+
+export interface AgBlockedServicesAll {
+  blocked_services: AgBlockedService[] | null;
+  groups?: Array<{ id: string }> | null;
+}
+
+/** Pause window of one weekday in ms since midnight. */
+export interface AgDayRange {
+  start: number;
+  end: number;
+}
+
+export type AgWeekday = 'sun' | 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat';
+
+/** Weekly schedule during which blocked services are not blocked. */
+export type AgSchedule = { time_zone: string } & Partial<Record<AgWeekday, AgDayRange>>;
+
 export interface AgAccessList {
   allowed_clients: string[] | null;
   disallowed_clients: string[] | null;

@@ -3,6 +3,7 @@ import { HttpError, basicAuth, request } from '../http.ts';
 import type {
   AgAccessList,
   AgBlockedServices,
+  AgBlockedServicesAll,
   AgCheckHost,
   AgClients,
   AgDnsInfo,
@@ -12,6 +13,7 @@ import type {
   AgFilterStatus,
   AgQueryLog,
   AgRewrite,
+  AgSchedule,
   AgStats,
   AgStatus,
   AgVersionInfo,
@@ -136,6 +138,15 @@ export class AdGuardClient {
       this.supportsBlockedServicesGet = true;
       return modern;
     }
+  }
+
+  /** Catalogue of all services AdGuard Home can block. */
+  blockedServicesAll() {
+    return this.call<AgBlockedServicesAll>('/blocked_services/all');
+  }
+
+  updateBlockedServices(ids: string[], schedule: AgSchedule) {
+    return this.call<string>('/blocked_services/update', { method: 'PUT', body: { ids, schedule } });
   }
 
   accessList() {

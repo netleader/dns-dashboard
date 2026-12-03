@@ -4,6 +4,7 @@ import type { Overview } from '../lib/api';
 import { t } from '../lib/i18n';
 import { FilterListsTab } from './settings/FilterLists';
 import { RulesTab } from './settings/RulesTab';
+import { BlockedServicesTab } from './settings/BlockedServices';
 
 export interface SettingsTabProps {
   o: Overview | null;
@@ -20,6 +21,7 @@ export interface SettingsTab {
 export const SETTINGS_TABS: SettingsTab[] = [
   { id: 'filters', label: t('filters.tab'), component: FilterListsTab },
   { id: 'rules', label: t('settings.rules.tab'), component: RulesTab },
+  { id: 'blocked-services', label: t('bs.tab'), component: BlockedServicesTab },
 ];
 
 export function SettingsPage({ o, route, go }: { o: Overview | null; route: string; go: (r: string) => void }) {

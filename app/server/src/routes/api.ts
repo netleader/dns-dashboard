@@ -7,6 +7,7 @@ import { type Overview, type OverviewBuilder, clientNameResolver, serverSummary 
 import type { Poller, ServerState } from '../poller.ts';
 import { type LogEntry, filterListNames, normalizeItem } from '../querylog.ts';
 import { parseUserRules } from '../settings/rules.ts';
+import { parseIds, parseSchedule, serviceCatalogue } from '../settings/blocked-services.ts';
 import { type SettingsWrite, applySettingsWrite, replySettingsWrite, settleWrites } from '../settings/write.ts';
 
 const RESPONSE_STATUSES = new Set([
@@ -334,6 +335,43 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
     const parsed = parseUserRules(req.body);
     if ('error' in parsed) return reply.code(400).send({ error: parsed.error });
     return settingsWrite(reply, (s) => s.client.setUserRules(parsed.rules));
+  });
+
+  // ---- Settings: blocked services ------------------------------------------
+
+  app.get('/api/settings/blocked-services', async (_req, reply) => {
+    const origin = poller.server(poller.originId())!;
+    try {
+      const [all, selected] = await Promise.all([origin.client.blockedServicesAll(), origin.client.blockedServices()]);
+      return {
+        services: serviceCatalogue(all),
+        groups: (all.groups ?? []).map((g) => g.id),
+        ids: selected.ids,
+        schedule: selected.schedule ?? null,
+      };
+    } catch (err) {
+      return reply.code(502).send({ error: errorMessage(err) });
+    }
+  });
+
+  app.put<{ Body: { ids?: unknown; schedule?: unknown } }>('/api/settings/blocked-services', async (req, reply) => {
+    const ids = parseIds(req.body?.ids);
+    if ('error' in ids) return reply.code(400).send({ error: ids.error });
+    const schedule = parseSchedule(req.body?.schedule);
+    if ('error' in schedule) return reply.code(400).send({ error: schedule.error });
+
+    // Only ids from the origin's catalogue may be written.
+    const origin = poller.server(poller.originId())!;
+    let known: Set<string>;
+    try {
+      known = new Set(serviceCatalogue(await origin.client.blockedServicesAll()).map((s) => s.id));
+    } catch (err) {
+      return reply.code(502).send({ error: errorMessage(err) });
+    }
+    const unknown = ids.ids.filter((id) => !known.has(id));
+    if (unknown.length) return reply.code(400).send({ error: `Unknown service ids: ${unknown.join(', ')}` });
+
+    return settingsWrite(reply, (s) => s.client.updateBlockedServices(ids.ids, schedule.schedule));
   });
 
   // ---- Actions -------------------------------------------------------------
