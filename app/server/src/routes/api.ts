@@ -270,6 +270,53 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
     };
   });
 
+  // ---- Settings: filter lists ---------------------------------------------
+
+  app.get('/api/settings/filters', async () => {
+    const status = await poller.server(poller.originId())!.client.filteringStatus();
+    const items = (all: AgFilter[] | null) =>
+      (all ?? []).map((f) => ({
+        name: f.name,
+        url: f.url,
+        enabled: f.enabled,
+        rulesCount: f.rules_count,
+        lastUpdated: f.last_updated ?? null,
+      }));
+    return { blocklists: items(status.filters), allowlists: items(status.whitelist_filters) };
+  });
+
+  app.post<{ Body: { name?: unknown; url?: unknown; whitelist?: unknown } }>('/api/settings/filters', async (req, reply) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    if (!name) return reply.code(400).send({ error: 'Name is required' });
+    if (!isFilterUrl(url)) return reply.code(400).send({ error: 'URL must be an http(s) URL or an absolute file path' });
+    const body = { name, url, whitelist: req.body.whitelist === true };
+    return settingsWrite(reply, (s) => s.client.addFilterUrl(body));
+  });
+
+  app.patch<{ Body: { url?: unknown; whitelist?: unknown; data?: { name?: unknown; url?: unknown; enabled?: unknown } } }>(
+    '/api/settings/filters',
+    async (req, reply) => {
+      const url = typeof req.body?.url === 'string' ? req.body.url : '';
+      const data = req.body?.data;
+      const name = typeof data?.name === 'string' ? data.name.trim() : '';
+      const newUrl = typeof data?.url === 'string' ? data.url.trim() : '';
+      if (!url) return reply.code(400).send({ error: 'URL is required' });
+      if (!name) return reply.code(400).send({ error: 'Name is required' });
+      if (!isFilterUrl(newUrl)) return reply.code(400).send({ error: 'URL must be an http(s) URL or an absolute file path' });
+      if (typeof data?.enabled !== 'boolean') return reply.code(400).send({ error: 'enabled must be true or false' });
+      const body = { url, whitelist: req.body.whitelist === true, data: { name, url: newUrl, enabled: data.enabled } };
+      return settingsWrite(reply, (s) => s.client.setFilterUrl(body));
+    },
+  );
+
+  app.delete<{ Body: { url?: unknown; whitelist?: unknown } }>('/api/settings/filters', async (req, reply) => {
+    const url = typeof req.body?.url === 'string' ? req.body.url : '';
+    if (!url) return reply.code(400).send({ error: 'URL is required' });
+    const body = { url, whitelist: req.body.whitelist === true };
+    return settingsWrite(reply, (s) => s.client.removeFilterUrl(body));
+  });
+
   // ---- Actions -------------------------------------------------------------
 
   app.post<{ Body: { enabled?: boolean; durationMs?: number } }>('/api/actions/protection', async (req, reply) => {
@@ -317,6 +364,17 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
     // With AdGuard Home Sync, write to the origin only and let sync distribute the change.
     return finish(reply, await applySettingsWrite(poller, apply));
   });
+}
+
+/** Filter list sources AdGuard accepts: an http(s) URL or an absolute file path on the server. */
+function isFilterUrl(url: string) {
+  if (url.startsWith('/')) return !url.startsWith('//');
+  try {
+    const u = new URL(url);
+    return (u.protocol === 'http:' || u.protocol === 'https:') && u.hostname !== '';
+  } catch {
+    return false;
+  }
 }
 
 function blockRule(domain: string) {

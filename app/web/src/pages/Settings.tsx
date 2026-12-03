@@ -2,6 +2,7 @@ import type { ComponentType } from 'react';
 import { Card, Empty, cx } from '../components/ui';
 import type { Overview } from '../lib/api';
 import { t } from '../lib/i18n';
+import { FilterListsTab } from './settings/FilterLists';
 
 export interface SettingsTabProps {
   o: Overview | null;
@@ -15,7 +16,9 @@ export interface SettingsTab {
 }
 
 /** Tab registry: each settings area adds exactly one entry here. */
-export const SETTINGS_TABS: SettingsTab[] = [];
+export const SETTINGS_TABS: SettingsTab[] = [
+  { id: 'filters', label: t('filters.tab'), component: FilterListsTab },
+];
 
 export function SettingsPage({ o, route, go }: { o: Overview | null; route: string; go: (r: string) => void }) {
   const requested = new URLSearchParams(route.split('?')[1] ?? '').get('tab');
