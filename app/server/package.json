@@ -6,7 +6,7 @@
     "dev": "node --watch --env-file-if-exists=../.env src/index.ts",
     "start": "node src/index.ts",
     "typecheck": "tsc -p .",
-    "test": "node --test test/"
+    "test": "node --test \"test/**/*.test.ts\""
   },
   "dependencies": {
     "fastify": "^5.12.8"
