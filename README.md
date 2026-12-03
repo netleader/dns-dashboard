@@ -1,49 +1,123 @@
-# dns-dashboard
+# DNS Dashboard
 
-![Version](https://img.shields.io/badge/dynamic/yaml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnetleader%2Fdns-dashboard%2Fmain%2Fdns-dashboard%2Fconfig.yaml&query=%24.version&label=version)
+![Release](https://img.shields.io/github/v/release/netleader/dns-dashboard) ![Image](https://img.shields.io/badge/ghcr.io-netleader%2Fdns--dashboard-blue)
 
-A Home Assistant app that brings two AdGuard Home servers (plus AdGuard Home Sync) together in one dashboard: status, statistics with its own long-term history, a merged query log, clients, a configuration comparison, and actions on both servers.
+A dashboard that brings two (or more) AdGuard Home servers, plus AdGuard Home Sync, together in one place: status, statistics with its own long-term history, a merged query log, clients, a configuration comparison, and actions on all servers at once. The interface is available in English and German and follows the browser language (`?lang=de` or `?lang=en` overrides it).
 
-Installation and usage: [dns-dashboard/DOCS.md](dns-dashboard/DOCS.md)
+It ships as a multi-arch (amd64, arm64) Docker image: `ghcr.io/netleader/dns-dashboard`.
 
-## Layout
+## Pages
 
+- **Overview** – key figures for the last 24 hours, traffic over time, top lists, server comparison, upstreams, alerts
+- **Statistics** – 24 hours up to 1 year: queries and blocks, load split, response times, weekly rhythm (heatmap), filtering results, query types, response codes, protocols, hits per filter list, blocked services, upstreams, top lists with trend, plus CSV export
+- **Query log** – all servers merged live, with search and filters; allow or block a domain right from an entry
+- **Clients** – every known client with activity, block rate and the server it uses
+- **Servers & sync** – configuration of all servers, filter lists (including outdated ones), sync status and a configuration comparison
+
+The control in the top right pauses (30 seconds to 8 hours) or disables protection on **all servers** at once.
+
+## Quick start
+
+1. Copy `compose.yaml` and `.env.example` to a directory on your Docker host, rename `.env.example` to `.env` and fill in the credentials.
+2. Adjust the URLs, the domain and the network in `compose.yaml` (the example uses Traefik v3 on an external network `proxy`).
+3. Start it:
+
+```bash
+docker compose up -d
 ```
-repository.yaml              Home Assistant app repository
-dns-dashboard/               the app (config.yaml, Dockerfile, docs)
-  app/server/                Node 24 + Fastify, TypeScript (runs via type stripping, no build step)
-    src/poller.ts            polls AdGuard Home, Sync and DNS (port 53)
-    src/db/                  SQLite history: ingest, rollups, statistics queries
-    src/routes/api.ts        REST + server-sent events + actions
-  app/web/                   React + Vite + Tailwind + ECharts
-    src/lib/i18n.ts          English (default) and German UI strings
-  app/dev/mock-adguard.ts    simulates two AdGuard Home servers and Sync
+
+The dashboard is then available at `https://dns-dashboard.example.com/` (or on port 8099 of the container).
+
+## Configuration
+
+Everything is configured with environment variables. Every variable also accepts a `<VAR>_FILE` variant naming a file whose content is the value (for Docker secrets, e.g. `DNS1_PASSWORD_FILE=/run/secrets/dns1_password`). Setting both `<VAR>` and `<VAR>_FILE` is an error. Invalid values stop the start with an error that lists every problem; passwords and file contents are never printed.
+
+`n` is 1 to 4. Servers must be numbered without gaps.
+
+| Variable | Required | Default | Range / values | Description |
+|---|---|---|---|---|
+| `DNS{n}_URL` | `DNS1_URL` yes | – | http(s) URL | Base URL of AdGuard Home server n |
+| `DNS{n}_NAME` | no | `DNS{n}` | text | Display name |
+| `DNS{n}_USERNAME` | no | – | text | Login; requires `DNS{n}_PASSWORD` |
+| `DNS{n}_PASSWORD` | no | – | text | Password; requires `DNS{n}_USERNAME` |
+| `DNS{n}_COLOR` | no | built-in palette | CSS colour | Colour in charts |
+| `DNS{n}_DNS_ADDRESS` | no | host of the URL | host or host:port | Address of the port-53 probe |
+| `SYNC_URL` | no | – | http(s) URL | AdGuard Home Sync API |
+| `SYNC_USERNAME` / `SYNC_PASSWORD` | no | – | text | Sync login; only together |
+| `ORIGIN` | no | `auto` | `auto`, `dns1` … `dns4` | Server that receives custom rules. `auto` takes it from AdGuard Home Sync |
+| `POLL_INTERVAL` | no | 10 | 3–300 s | Poll interval of the servers |
+| `QUERYLOG_POLL_INTERVAL` | no | 5 | 2–300 s | Poll interval of the query log |
+| `HISTORY_RAW_DAYS` | no | 7 | 1–90 | Days individual queries are kept |
+| `HISTORY_HOURLY_DAYS` | no | 365 | 7–1825 | Days hourly values are kept |
+| `DNS_PROBE_DOMAIN` | no | `example.com` | domain | Domain resolved by the DNS probe |
+| `DNS_PROBE_INTERVAL` | no | 60 | 10–3600 s | Seconds between probes |
+| `AUTH_USERNAME` / `AUTH_PASSWORD` | no | – | text | Built-in Basic Auth; only together |
+| `PORT` | no | 8099 | 1–65535 | Listen port |
+| `DATA_DIR` | no | `/data` in the image | path | Directory for the databases |
+| `LOG_LEVEL` | no | `warn` | `fatal`, `error`, `warn`, `info`, `debug`, `trace`, `silent` | Log level |
+
+Unset or empty variables use the default. Out-of-range numbers are an error, they are not clamped.
+
+### AdGuard Home Sync
+
+The sync API listens on port 8080 by default. If `API_USERNAME`/`API_PASSWORD` are set there, use them as `SYNC_USERNAME`/`SYNC_PASSWORD`. The time of the last sync is derived from the sync status and, if `API_METRICS_ENABLED` is on, from its Prometheus metrics.
+
+Custom rules (**Allow** / **Block**) are written to the **origin** and a sync is triggered afterwards. Without sync, rules are written to every server.
+
+## Security
+
+The dashboard can pause protection and write allow and block rules on all your DNS servers, so do not expose it unprotected.
+
+- **Reverse proxy with TLS** is the recommended setup (see `compose.yaml`). Credentials of your AdGuard servers never leave the backend.
+- **Built-in Basic Auth:** set `AUTH_USERNAME` and `AUTH_PASSWORD` to protect every route. The password is compared in constant time. Use it together with HTTPS, as Basic Auth sends credentials with every request. If you already authenticate at the proxy (Traefik basicauth, forward auth), leave both unset; the server then logs a warning at startup.
+- **Cross-site protection:** state-changing requests with `Sec-Fetch-Site: cross-site` or `same-site` are rejected with 403.
+- **`GET /healthz`** returns `{"status":"ok","version":"…"}` without authentication. It only reports that the process is alive, independent of AdGuard Home. The image uses it for its `HEALTHCHECK`.
+
+## Notes
+
+- **DNS probe:** the dashboard regularly resolves `DNS_PROBE_DOMAIN` directly on port 53 (`DNS_PROBE_INTERVAL`). These queries appear in the query log. To hide them, add a client for the Docker host's IP in AdGuard Home and enable "Ignore in query log" and "Ignore in statistics".
+- **History and data:** AdGuard Home only provides hourly values for the last 24 hours. The dashboard stores them itself in `/data/history.db`, so longer ranges fill up over time. Individual queries are kept in `/data/raw.db` (7 days by default) and can be left out of backups. Mount `/data` as a volume (the compose file uses a named volume) and back up `history.db`.
+
+## Updating
+
+```bash
+docker compose pull && docker compose up -d
 ```
+
+Tags: `latest` (newest release), `X.Y` (newest patch of a minor version), `X.Y.Z` (exact release), `edge` (current `main`), `sha-<short>`.
+
+## Migrating from releases before 1.0.0
+
+Earlier releases (0.x) were a Home Assistant app configured through its options. Configuration is now environment-only. Renamed variables: `DNS{n}_USER` → `DNS{n}_USERNAME`, `DNS{n}_PASS` → `DNS{n}_PASSWORD`, `SYNC_USER` → `SYNC_USERNAME`, `SYNC_PASS` → `SYNC_PASSWORD`. Copy `history.db` into the new `/data` volume to keep the history.
 
 ## Development
 
 ```bash
-cd dns-dashboard/app
-npm install
+cd app
+npm ci
 cp .env.example .env        # mock values; enter URLs/credentials for real servers
+npm run mock                # simulated AdGuard Home servers and Sync
+npm run dev:server          # in a second terminal
+npm run dev:web             # in a third terminal
 ```
 
-With simulated servers:
-
-```bash
-npm run mock
-```
-
-```bash
-npm run dev:server
-```
-
-```bash
-npm run dev:web
-```
-
-The frontend then runs on http://localhost:5173 (API proxied to :8099); append `?lang=de` to check the German UI. Tests and typecheck:
+The frontend runs on http://localhost:5173 (API proxied to :8099); append `?lang=de` to check the German UI. Tests and typecheck:
 
 ```bash
 npm test && npm run typecheck
+```
+
+## Layout
+
+```
+Dockerfile, compose.yaml     image and example deployment
+.github/                     CI (tests, multi-arch image to GHCR), Dependabot
+app/server/                  Node 24 + Fastify, TypeScript (runs via type stripping, no build step)
+  src/config.ts              environment configuration and validation
+  src/security.ts            Basic Auth, cross-site protection
+  src/poller.ts              polls AdGuard Home, Sync and DNS (port 53)
+  src/db/                    SQLite history: ingest, rollups, statistics queries
+  src/routes/api.ts          REST + server-sent events + actions
+app/web/                     React + Vite + Tailwind + ECharts
+app/dev/mock-adguard.ts      simulates two AdGuard Home servers and Sync
 ```

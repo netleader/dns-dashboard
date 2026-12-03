@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { redactUrl } from './redact.ts';
 
 export interface ServerConfig {
   id: string;
@@ -31,103 +32,168 @@ export interface AppConfig {
   dnsProbeInterval: number;
   dataDir: string;
   port: number;
-  /** Inside Home Assistant only the ingress proxy may connect. */
-  ingressOnly: boolean;
+  /** Optional built-in Basic Auth for the whole dashboard. */
+  auth?: { username: string; password: string };
+  logLevel: string;
 }
 
 const DEFAULT_COLORS = ['#199e70', '#9085e9', '#e66767', '#c98500'];
+const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'];
 
-/** Shape of /data/options.json written by the Supervisor from config.yaml. */
-interface HaOptions {
-  servers?: Array<{ name?: string; url?: string; username?: string; password?: string; color?: string; dns_address?: string }>;
-  sync_url?: string;
-  sync_username?: string;
-  sync_password?: string;
-  origin?: string;
-  poll_interval?: number;
-  querylog_poll_interval?: number;
-  history_raw_days?: number;
-  history_hourly_days?: number;
-  dns_probe_domain?: string;
-  dns_probe_interval?: number;
+interface Raw {
+  value: string;
+  /** True if the value was read from a `<VAR>_FILE`; such values are never echoed in error messages. */
+  fromFile: boolean;
 }
 
-const blank = (v: string | undefined) => (v && v.trim() !== '' ? v.trim() : undefined);
+/**
+ * Builds the configuration from environment variables only. Every variable also accepts `<VAR>_FILE`
+ * (path to a file holding the value, e.g. a Docker secret). All problems are collected and thrown as
+ * one Error with one line per problem; messages never contain passwords or file contents.
+ */
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const errors: string[] = [];
 
-/** Parses a numeric environment variable: unset or empty means "use the default", anything else must be finite. */
-function envNumber(name: string): number | undefined {
-  const raw = process.env[name];
-  if (raw === undefined || raw.trim() === '') return undefined;
-  const value = Number(raw);
-  if (!Number.isFinite(value)) throw new Error(`Invalid number for ${name}: "${raw}"`);
-  return value;
-}
-
-function fromEnv(): HaOptions {
-  const env = process.env;
-  const servers: NonNullable<HaOptions['servers']> = [];
-  for (const n of [1, 2, 3, 4]) {
-    const url = env[`DNS${n}_URL`];
-    if (!url) continue;
-    servers.push({
-      name: env[`DNS${n}_NAME`] ?? `DNS${n}`,
-      url,
-      username: env[`DNS${n}_USER`],
-      password: env[`DNS${n}_PASS`],
-      color: env[`DNS${n}_COLOR`],
-      dns_address: env[`DNS${n}_DNS_ADDRESS`],
-    });
-  }
-  return {
-    servers,
-    sync_url: env.SYNC_URL,
-    sync_username: env.SYNC_USER,
-    sync_password: env.SYNC_PASS,
-    origin: env.ORIGIN,
-    poll_interval: envNumber('POLL_INTERVAL'),
-    querylog_poll_interval: envNumber('QUERYLOG_POLL_INTERVAL'),
-    history_raw_days: envNumber('HISTORY_RAW_DAYS'),
-    history_hourly_days: envNumber('HISTORY_HOURLY_DAYS'),
-    dns_probe_domain: env.DNS_PROBE_DOMAIN,
-    dns_probe_interval: envNumber('DNS_PROBE_INTERVAL'),
+  /** Reads a variable (or its _FILE variant). Unset or blank means undefined. */
+  const read = (name: string): Raw | undefined => {
+    const inline = env[name];
+    const file = env[`${name}_FILE`];
+    const hasInline = inline !== undefined && inline.trim() !== '';
+    const hasFile = file !== undefined && file.trim() !== '';
+    if (hasInline && hasFile) {
+      errors.push(`${name} and ${name}_FILE are both set; use only one`);
+      return undefined;
+    }
+    if (hasFile) {
+      try {
+        const content = readFileSync(file, 'utf8').trim();
+        return content === '' ? undefined : { value: content, fromFile: true };
+      } catch {
+        errors.push(`${name}_FILE: cannot read file "${file}"`);
+        return undefined;
+      }
+    }
+    return hasInline ? { value: inline.trim(), fromFile: false } : undefined;
   };
-}
 
-export function loadConfig(): AppConfig {
-  const optionsPath = process.env.OPTIONS_PATH ?? '/data/options.json';
-  const inHa = existsSync(optionsPath);
-  const o: HaOptions = inHa ? JSON.parse(readFileSync(optionsPath, 'utf8')) : fromEnv();
+  const str = (name: string): string | undefined => read(name)?.value;
 
-  const servers: ServerConfig[] = (o.servers ?? [])
-    .filter((s) => blank(s.url))
-    .map((s, i) => ({
-      id: `dns${i + 1}`,
-      name: blank(s.name) ?? `DNS${i + 1}`,
-      url: s.url!.trim().replace(/\/+$/, ''),
-      username: blank(s.username),
-      password: blank(s.password),
-      color: blank(s.color) ?? DEFAULT_COLORS[i % DEFAULT_COLORS.length],
-      dnsAddress: blank(s.dns_address),
-    }));
-  if (servers.length === 0) {
-    throw new Error('No AdGuard Home servers configured (options "servers" or DNS1_URL/DNS2_URL).');
+  /** Shows a value in an error message unless it came from a file. */
+  const shown = (raw: Raw) => (raw.fromFile ? '(value from file)' : `"${raw.value}"`);
+
+  const url = (name: string): string | undefined => {
+    const raw = read(name);
+    if (!raw) return undefined;
+    let ok = false;
+    try {
+      const u = new URL(raw.value);
+      ok = u.protocol === 'http:' || u.protocol === 'https:';
+    } catch {
+      // handled below
+    }
+    if (!ok) {
+      const display = raw.fromFile ? '(value from file)' : `"${redactUrl(raw.value)}"`;
+      errors.push(`${name}: invalid URL ${display} (only http: and https: URLs are allowed)`);
+      return undefined;
+    }
+    return raw.value.replace(/\/+$/, '');
+  };
+
+  const int = (name: string, def: number, min: number, max: number): number => {
+    const raw = read(name);
+    if (!raw) return def;
+    const n = Number(raw.value);
+    if (!/^[+-]?\d+$/.test(raw.value) || !Number.isInteger(n) || n < min || n > max) {
+      errors.push(`${name}: invalid value ${shown(raw)}, expected an integer between ${min} and ${max}`);
+      return def;
+    }
+    return n;
+  };
+
+  /** Username and password must come together. */
+  const credentials = (userVar: string, passVar: string) => {
+    const username = str(userVar);
+    const password = str(passVar);
+    if ((username === undefined) !== (password === undefined)) {
+      errors.push(`${userVar} and ${passVar} must be set together`);
+    }
+    return { username, password };
+  };
+
+  // Servers: DNS1..DNS4, no gaps.
+  const servers: ServerConfig[] = [];
+  const isSet = (name: string) => (env[name] ?? '').trim() !== '' || (env[`${name}_FILE`] ?? '').trim() !== '';
+  const highest = [1, 2, 3, 4].filter((n) => isSet(`DNS${n}_URL`)).pop() ?? 0;
+  for (let n = 1; n <= Math.max(highest, 1); n++) {
+    const before = errors.length;
+    if (!isSet(`DNS${n}_URL`)) {
+      errors.push(
+        n === 1
+          ? 'DNS1_URL is required (URL of the first AdGuard Home server)'
+          : `DNS${n}_URL is required because DNS${highest}_URL is set (no gaps allowed)`,
+      );
+      continue;
+    }
+    const u = url(`DNS${n}_URL`);
+    const { username, password } = credentials(`DNS${n}_USERNAME`, `DNS${n}_PASSWORD`);
+    const name = str(`DNS${n}_NAME`) ?? `DNS${n}`;
+    const color = str(`DNS${n}_COLOR`) ?? DEFAULT_COLORS[(n - 1) % DEFAULT_COLORS.length];
+    const dnsAddress = str(`DNS${n}_DNS_ADDRESS`);
+    if (u === undefined || errors.length > before) continue;
+    servers.push({ id: `dns${n}`, name, url: u, username, password, color, dnsAddress });
   }
 
-  const syncUrl = blank(o.sync_url);
+  let sync: SyncConfig | undefined;
+  const syncUrl = url('SYNC_URL');
+  const syncCreds = credentials('SYNC_USERNAME', 'SYNC_PASSWORD');
+  if (syncUrl) sync = { url: syncUrl, username: syncCreds.username, password: syncCreds.password };
+
+  const originRaw = read('ORIGIN');
+  const origin = originRaw?.value ?? 'auto';
+  const serverIds = Array.from({ length: Math.max(highest, 1) }, (_, i) => `dns${i + 1}`);
+  if (originRaw && origin !== 'auto' && !serverIds.includes(origin)) {
+    const ids = ['auto', ...serverIds].join(', ');
+    errors.push(`ORIGIN: invalid value ${shown(originRaw)}, expected one of: ${ids}`);
+  }
+
+  const pollInterval = int('POLL_INTERVAL', 10, 3, 300);
+  const querylogPollInterval = int('QUERYLOG_POLL_INTERVAL', 5, 2, 300);
+  const historyRawDays = int('HISTORY_RAW_DAYS', 7, 1, 90);
+  const historyHourlyDays = int('HISTORY_HOURLY_DAYS', 365, 7, 1825);
+  const dnsProbeInterval = int('DNS_PROBE_INTERVAL', 60, 10, 3600);
+  const port = int('PORT', 8099, 1, 65535);
+
+  const authCreds = credentials('AUTH_USERNAME', 'AUTH_PASSWORD');
+  const auth =
+    authCreds.username !== undefined && authCreds.password !== undefined
+      ? { username: authCreds.username, password: authCreds.password }
+      : undefined;
+
+  const levelRaw = read('LOG_LEVEL');
+  let logLevel = 'warn';
+  if (levelRaw) {
+    if (LOG_LEVELS.includes(levelRaw.value)) logLevel = levelRaw.value;
+    else errors.push(`LOG_LEVEL: invalid value ${shown(levelRaw)}, expected one of: ${LOG_LEVELS.join(', ')}`);
+  }
+
+  const dnsProbeDomain = str('DNS_PROBE_DOMAIN') ?? 'example.com';
+  const dataDir = str('DATA_DIR') ?? './.data';
+
+  if (errors.length > 0) throw new Error(errors.join('\n'));
+
   return {
     servers,
-    sync: syncUrl
-      ? { url: syncUrl.replace(/\/+$/, ''), username: blank(o.sync_username), password: blank(o.sync_password) }
-      : undefined,
-    origin: blank(o.origin) ?? 'auto',
-    pollInterval: Math.max(3, o.poll_interval ?? 10),
-    querylogPollInterval: Math.max(2, o.querylog_poll_interval ?? 5),
-    historyRawDays: Math.max(1, o.history_raw_days ?? 7),
-    historyHourlyDays: Math.max(7, o.history_hourly_days ?? 365),
-    dnsProbeDomain: blank(o.dns_probe_domain) ?? 'example.com',
-    dnsProbeInterval: Math.max(10, o.dns_probe_interval ?? 60),
-    dataDir: process.env.DATA_DIR ?? (inHa ? '/data' : './.data'),
-    port: envNumber('PORT') ?? 8099,
-    ingressOnly: inHa && process.env.INGRESS_ONLY !== 'false',
+    sync,
+    origin,
+    pollInterval,
+    querylogPollInterval,
+    historyRawDays,
+    historyHourlyDays,
+    dnsProbeDomain,
+    dnsProbeInterval,
+    dataDir,
+    port,
+    auth,
+    logLevel,
   };
 }

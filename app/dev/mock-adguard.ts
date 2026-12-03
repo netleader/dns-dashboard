@@ -6,20 +6,20 @@ import { type IncomingMessage, type ServerResponse, createServer } from 'node:ht
 const HOUR = 3600_000;
 
 const CLIENTS = [
-  ['192.168.10.20', 'MacBook-Pro'],
-  ['192.168.10.21', 'iPhone'],
-  ['192.168.10.22', 'iPad'],
-  ['192.168.10.23', 'Apple-TV'],
-  ['192.168.10.24', 'HomePod-Kitchen'],
-  ['192.168.10.30', 'Sonos-Living-Room'],
-  ['192.168.10.31', 'Fire-TV'],
-  ['192.168.10.40', 'Shelly-Plug-1'],
-  ['192.168.10.41', 'Shelly-Plug-2'],
-  ['192.168.10.50', 'Printer'],
-  ['192.168.10.60', 'NAS'],
-  ['192.168.10.61', 'Windows-PC'],
-  ['192.168.10.70', 'Pixel'],
-  ['192.168.10.10', 'homeassistant'],
+  ['192.168.1.20', 'MacBook-Pro'],
+  ['192.168.1.21', 'iPhone'],
+  ['192.168.1.22', 'iPad'],
+  ['192.168.1.23', 'Apple-TV'],
+  ['192.168.1.24', 'HomePod-Kitchen'],
+  ['192.168.1.30', 'Sonos-Living-Room'],
+  ['192.168.1.31', 'Fire-TV'],
+  ['192.168.1.40', 'Shelly-Plug-1'],
+  ['192.168.1.41', 'Shelly-Plug-2'],
+  ['192.168.1.50', 'Printer'],
+  ['192.168.1.60', 'NAS'],
+  ['192.168.1.61', 'Windows-PC'],
+  ['192.168.1.70', 'Pixel'],
+  ['192.168.1.10', 'home-server'],
 ] as const;
 
 const DOMAINS: Array<[string, number]> = [
@@ -225,7 +225,7 @@ class MockAdGuard {
     switch (`${req.method} ${url.pathname}`) {
       case 'GET /control/status':
         return {
-          dns_addresses: ['192.168.10.x'],
+          dns_addresses: ['192.168.1.x'],
           dns_port: 53,
           http_port: 80,
           protection_enabled: this.protectionEnabled,
@@ -250,8 +250,8 @@ class MockAdGuard {
       case 'GET /control/clients':
         return {
           clients: [
-            { name: 'Kids-iPad', ids: ['192.168.10.22'], tags: ['user_child'], use_global_settings: false, filtering_enabled: true, parental_enabled: true, safebrowsing_enabled: true },
-            { name: 'Living-Room-TV', ids: ['192.168.10.23', '192.168.10.31'], tags: ['device_tv'], use_global_settings: true },
+            { name: 'Kids-iPad', ids: ['192.168.1.22'], tags: ['user_child'], use_global_settings: false, filtering_enabled: true, parental_enabled: true, safebrowsing_enabled: true },
+            { name: 'Living-Room-TV', ids: ['192.168.1.23', '192.168.1.31'], tags: ['device_tv'], use_global_settings: true },
           ],
           auto_clients: CLIENTS.map(([ip, name]) => ({ ip, name, source: 'rDNS' })),
         };
@@ -277,7 +277,7 @@ class MockAdGuard {
       case 'GET /control/safesearch/status':
         return { enabled: false };
       case 'GET /control/rewrite/list':
-        return [{ domain: 'ha.home.arpa', answer: '192.168.10.10', enabled: true }, { domain: 'nas.home.arpa', answer: '192.168.10.60', enabled: true }];
+        return [{ domain: 'server.home.arpa', answer: '192.168.1.10', enabled: true }, { domain: 'nas.home.arpa', answer: '192.168.1.60', enabled: true }];
       case 'GET /control/blocked_services/get':
         return { ids: ['tiktok'], schedule: { time_zone: 'Local' } };
       case 'GET /control/access/list':

@@ -1,0 +1,42 @@
+services:
+  dns-dashboard:
+    image: ghcr.io/netleader/dns-dashboard:latest
+    container_name: dns-dashboard
+    restart: unless-stopped
+    environment:
+      DNS1_NAME: DNS1
+      DNS1_URL: https://adguard.example.com
+      DNS1_USERNAME: ${DNS1_USERNAME}
+      DNS1_PASSWORD: ${DNS1_PASSWORD}
+      DNS1_DNS_ADDRESS: 192.168.1.2
+      DNS2_NAME: DNS2
+      DNS2_URL: http://192.168.1.3:8083
+      DNS2_USERNAME: ${DNS2_USERNAME}
+      DNS2_PASSWORD: ${DNS2_PASSWORD}
+      DNS2_DNS_ADDRESS: 192.168.1.3
+      SYNC_URL: https://adguard-sync.example.com
+      SYNC_USERNAME: ${SYNC_USERNAME}
+      SYNC_PASSWORD: ${SYNC_PASSWORD}
+      ORIGIN: dns1
+      # Optional built-in Basic Auth. Leave empty when a reverse proxy already authenticates.
+      AUTH_USERNAME: ${AUTH_USERNAME:-}
+      AUTH_PASSWORD: ${AUTH_PASSWORD:-}
+    volumes:
+      - dns-dashboard-data:/data
+    networks:
+      - proxy
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=proxy
+      - traefik.http.routers.dns-dashboard.rule=Host(`dns-dashboard.example.com`)
+      - traefik.http.routers.dns-dashboard.entrypoints=websecure
+      - traefik.http.routers.dns-dashboard.tls=true
+      - traefik.http.routers.dns-dashboard.service=dns-dashboard
+      - traefik.http.services.dns-dashboard.loadbalancer.server.port=8099
+
+networks:
+  proxy:
+    external: true
+
+volumes:
+  dns-dashboard-data:

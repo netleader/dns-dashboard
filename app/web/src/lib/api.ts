@@ -104,7 +104,7 @@ export interface ActionResult {
 
 export class ApiError extends Error {}
 
-/** All URLs are relative so they resolve below the ingress path. */
+/** All URLs are relative so they also resolve below a reverse proxy path prefix. */
 export async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   const res = await fetch(path, { signal });
   if (!res.ok) throw new ApiError((await res.text()) || res.statusText);

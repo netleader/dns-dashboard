@@ -1,7 +1,7 @@
 @import 'tailwindcss';
 @import '@fontsource-variable/inter';
 
-/* Neutral dark theme in the style of Home Assistant. Chart colours are validated against --color-card-solid. */
+/* Neutral dark theme. Chart colours are validated against --color-card-solid. */
 @theme {
   --font-sans: 'Inter Variable', system-ui, -apple-system, 'Segoe UI', sans-serif;
 

@@ -2,7 +2,7 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 
-// Relative base: under Home Assistant ingress the app lives below /api/hassio_ingress/<token>/.
+// Relative base: the app works at a domain root and below a path prefix of a reverse proxy.
 export default defineConfig({
   base: './',
   plugins: [react(), tailwindcss()],

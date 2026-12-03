@@ -1,19 +1,28 @@
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import Fastify from 'fastify';
-import { loadConfig } from './config.ts';
+import { type AppConfig, loadConfig } from './config.ts';
 import { History } from './db/history.ts';
 import { Ingestor } from './db/ingest.ts';
 import { StatsQueries } from './db/queries.ts';
+import { registerHealth } from './health.ts';
 import { errorMessage } from './http.ts';
 import { type Overview, OverviewBuilder } from './overview.ts';
 import { Poller } from './poller.ts';
+import { redactUrl } from './redact.ts';
 import { registerApi } from './routes/api.ts';
+import { registerSecurity } from './security.ts';
 import { registerStatic } from './static.ts';
 
-/** Only the Supervisor's ingress proxy (and local health checks) may talk to us inside Home Assistant. */
-const INGRESS_PEERS = new Set(['172.30.32.2', '127.0.0.1', '::1', '::ffff:172.30.32.2', '::ffff:127.0.0.1']);
+const version: string = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version;
 
-const config = loadConfig();
+let config: AppConfig;
+try {
+  config = loadConfig();
+} catch (err) {
+  console.error(`Configuration error:\n${errorMessage(err)}`);
+  process.exit(1);
+}
 const history = new History(config.dataDir, config.historyRawDays, config.historyHourlyDays);
 const stats = new StatsQueries(history);
 const poller = new Poller(config, history);
@@ -41,12 +50,12 @@ poller.on('stats', (id, s) => {
 });
 poller.on('update', publish);
 
-const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'warn' } });
+const app = Fastify({ logger: { level: config.logLevel } });
 
-if (config.ingressOnly) {
-  app.addHook('onRequest', async (req, reply) => {
-    if (!INGRESS_PEERS.has(req.socket.remoteAddress ?? '')) return reply.code(403).send('Forbidden');
-  });
+registerHealth(app, { version });
+registerSecurity(app, { auth: config.auth });
+if (!config.auth) {
+  console.warn('AUTH_USERNAME/AUTH_PASSWORD are not set: the dashboard is open to everyone who can reach it. Use a reverse proxy with authentication or set them.');
 }
 
 await registerApi(app, {
@@ -68,8 +77,8 @@ poller.start();
 ingestor.start();
 await app.listen({ host: '0.0.0.0', port: config.port });
 console.log(
-  `DNS-Dashboard listening on :${config.port} – servers: ${config.servers.map((s) => `${s.name} (${s.url})`).join(', ')}` +
-    (config.sync ? `, sync: ${config.sync.url}` : ''),
+  `DNS Dashboard ${version} listening on :${config.port} – servers: ${config.servers.map((s) => `${s.name} (${redactUrl(s.url)})`).join(', ')}` +
+    (config.sync ? `, sync: ${redactUrl(config.sync.url)}` : ''),
 );
 
 const shutdown = async () => {
