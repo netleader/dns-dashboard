@@ -1,5 +1,5 @@
 # Build stage runs on the build platform; the web bundle is architecture independent.
-FROM --platform=$BUILDPLATFORM node:24.22.3-alpine AS build
+FROM --platform=$BUILDPLATFORM node:24.23.0-alpine AS build
 WORKDIR /src
 COPY app/package.json app/package-lock.json ./
 COPY app/server/package.json server/
@@ -9,7 +9,7 @@ COPY app/server server
 COPY app/web web
 RUN npm run build -w web
 
-FROM node:24.22.3-alpine
+FROM node:24.23.0-alpine
 ARG VERSION=0.0.0-dev
 ARG REVISION=unknown
 LABEL org.opencontainers.image.source="https://github.com/netleader/dns-dashboard" \
