@@ -288,7 +288,8 @@ const ALERT_STYLE = {
 function alertText(a: Alert, servers: Overview['servers']) {
   const params: Record<string, string | number> = { ...a.params };
   if (a.code === 'paused' && typeof params.until === 'number') params.until = fmtTime(params.until);
-  const title = t(`alert.${a.code}` as Key, params);
+  const key = a.code === 'slow_processing' && params.basis === 'median' ? 'alert.slow_processing_median' : `alert.${a.code}`;
+  const title = t(key as Key, params);
   const server = servers.find((s) => s.id === a.server)?.name;
   const areas = typeof a.params?.areas === 'string' ? a.params.areas.split(',').map((k) => t(`drift.${k}` as Key)).join(', ') : undefined;
   return { title: server ? `${server}: ${title}` : title, detail: a.detail ?? areas };

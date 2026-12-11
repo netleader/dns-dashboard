@@ -59,7 +59,7 @@ export class OverviewBuilder {
   build(now = Date.now()) {
     const { poller } = this;
     this.drift = computeDrift(poller.servers, now);
-    this.alerts = computeAlerts(poller.servers, poller.sync, this.drift, now, poller.latestRelease);
+    this.alerts = computeAlerts(poller.servers, poller.sync, this.drift, now, poller.latestRelease, this.stats?.recentProcessing(poller.servers.map((s) => s.cfg.id), now));
     const originId = poller.originId();
     const withStats: ServerStats[] = poller.servers.filter((s) => s.stats).map((s) => ({ id: s.cfg.id, stats: s.stats! }));
     const name = clientNameResolver(poller.servers, this.stats?.knownClientNames());
