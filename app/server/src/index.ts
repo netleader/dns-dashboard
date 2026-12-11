@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import Fastify from 'fastify';
-import { type AppConfig, loadConfig } from './config.ts';
+import { type AppConfig, DEFAULT_SESSION_DAYS, loadConfig } from './config.ts';
 import { History } from './db/history.ts';
 import { Ingestor } from './db/ingest.ts';
 import { StatsQueries } from './db/queries.ts';
@@ -53,7 +53,7 @@ poller.on('update', publish);
 const app = Fastify({ logger: { level: config.logLevel } });
 
 registerHealth(app, { version });
-registerSecurity(app, { auth: config.auth });
+registerSecurity(app, { auth: config.auth, dataDir: config.dataDir, sessionDays: config.sessionDays ?? DEFAULT_SESSION_DAYS });
 if (!config.auth) {
   console.warn('AUTH_USERNAME/AUTH_PASSWORD are not set: the dashboard is open to everyone who can reach it. Use a reverse proxy with authentication or set them.');
 }

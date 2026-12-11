@@ -51,7 +51,8 @@ Everything is configured with environment variables. Every variable also accepts
 | `HISTORY_HOURLY_DAYS` | no | 365 | 7–1825 | Days hourly values are kept |
 | `DNS_PROBE_DOMAIN` | no | `example.com` | domain | Domain resolved by the DNS probe |
 | `DNS_PROBE_INTERVAL` | no | 60 | 10–3600 s | Seconds between probes |
-| `AUTH_USERNAME` / `AUTH_PASSWORD` | no | – | text | Built-in Basic Auth; only together |
+| `AUTH_USERNAME` / `AUTH_PASSWORD` | no | – | text | Built-in sign-in page with sessions; only together. Basic Auth stays accepted for API clients |
+| `SESSION_DAYS` | no | 30 | 1–365 | Days a sign-in session stays valid |
 | `PORT` | no | 8099 | 1–65535 | Listen port |
 | `DATA_DIR` | no | `/data` in the image | path | Directory for the databases |
 | `LOG_LEVEL` | no | `warn` | `fatal`, `error`, `warn`, `info`, `debug`, `trace`, `silent` | Log level |
@@ -69,7 +70,8 @@ Custom rules (**Allow** / **Block**) are written to the **origin** and a sync is
 The dashboard can pause protection and write allow and block rules on all your DNS servers, so do not expose it unprotected.
 
 - **Reverse proxy with TLS** is the recommended setup (see `compose.yaml`). Credentials of your AdGuard servers never leave the backend.
-- **Built-in Basic Auth:** set `AUTH_USERNAME` and `AUTH_PASSWORD` to protect every route. The password is compared in constant time. Use it together with HTTPS, as Basic Auth sends credentials with every request. If you already authenticate at the proxy (Traefik basicauth, forward auth), leave both unset; the server then logs a warning at startup.
+- **Built-in sign-in:** set `AUTH_USERNAME` and `AUTH_PASSWORD` (or `AUTH_PASSWORD_FILE`, e.g. a Docker secret, see `compose.yaml`) and the dashboard shows a sign-in page. A successful sign-in sets the `dns_dashboard_session` cookie (`HttpOnly`, `SameSite=Strict`, `Secure` over HTTPS) that lasts `SESSION_DAYS` days. The server stores only a hash of the session token in `DATA_DIR`, so sessions survive restarts and updates; changing the username or password signs everyone out. The password is compared in constant time. All `/api/*` routes except `/api/auth/*` need a session; `/healthz` and the static frontend stay public. A valid `Authorization: Basic` header is still accepted on `/api/*` for scripts. If you already authenticate at the proxy (Traefik basicauth, forward auth), leave both unset; the server then logs a warning at startup.
+- **Brute-force throttle:** after 5 failed credential checks (sign-in or Basic header) from one client address within 15 minutes, further attempts from that address get `429` with a `Retry-After` header until the window has passed; a successful sign-in resets the counter. Behind a reverse proxy the client address is the proxy, so the limit then applies to all users together.
 - **Cross-site protection:** state-changing requests with `Sec-Fetch-Site: cross-site` or `same-site` are rejected with 403.
 - **`GET /healthz`** returns `{"status":"ok","version":"…"}` without authentication. It only reports that the process is alive, independent of AdGuard Home. The image uses it for its `HEALTHCHECK`.
 
@@ -132,7 +134,7 @@ Dockerfile, compose.yaml     image and example deployment
 .github/                     CI (tests, multi-arch image to GHCR), Dependabot
 app/server/                  Node 24 + Fastify, TypeScript (runs via type stripping, no build step)
   src/config.ts              environment configuration and validation
-  src/security.ts            Basic Auth, cross-site protection
+  src/security.ts            Sign-in sessions, throttle, Basic Auth for API clients, cross-site protection
   src/poller.ts              polls AdGuard Home, Sync and DNS (port 53)
   src/db/                    SQLite history: ingest, rollups, statistics queries
   src/routes/api.ts          REST + server-sent events + actions

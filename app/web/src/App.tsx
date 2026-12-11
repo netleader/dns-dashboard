@@ -1,14 +1,15 @@
 import { BarChart3, LayoutDashboard, ListTree, Server, Settings, Users } from 'lucide-react';
 import { ToastProvider } from './components/bits';
-import { ProtectionControl, ServerPill, SyncBadge } from './components/Header';
+import { ProtectionControl, ServerPill, SignOutButton, SyncBadge } from './components/Header';
 import { Skeleton, cx } from './components/ui';
-import { useHashRoute, useOverview } from './lib/hooks';
+import { useHashRoute, useOverview, useSession } from './lib/hooks';
 import { t } from './lib/i18n';
 import { ClientsPage } from './pages/Clients';
 import { OverviewPage } from './pages/Overview';
 import { QueryLogPage } from './pages/QueryLog';
 import { ServersPage } from './pages/Servers';
 import { SettingsPage } from './pages/Settings';
+import { SessionLoading, SignInPage } from './pages/SignIn';
 import { StatisticsPage } from './pages/Statistics';
 
 const NAV = [
@@ -20,7 +21,15 @@ const NAV = [
   { id: 'settings', label: t('nav.settings'), icon: Settings },
 ];
 
+/** Waits for the session answer, then shows either the sign-in page or the dashboard. */
 export function App() {
+  const { session, signedIn, signedOut } = useSession();
+  if (!session) return <SessionLoading />;
+  if (session.authRequired && !session.authenticated) return <SignInPage onSignedIn={signedIn} />;
+  return <Dashboard onSignedOut={session.authRequired ? signedOut : undefined} />;
+}
+
+function Dashboard({ onSignedOut }: { onSignedOut?: () => void }) {
   const { data: overview, live } = useOverview();
   const [route, go] = useHashRoute();
   const page = NAV.some((n) => n.id === route.split('?')[0]) ? route.split('?')[0] : 'overview';
@@ -51,6 +60,7 @@ export function App() {
             ) : (
               <Skeleton className="h-9 w-80" />
             )}
+            {onSignedOut && <SignOutButton onSignedOut={onSignedOut} />}
           </div>
         </header>
 

@@ -1,5 +1,40 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { type Overview, getJson } from './api';
+import { type AuthSession, type Overview, getJson, onUnauthorized } from './api';
+
+const SESSION_RETRY_MS = 5_000;
+
+/**
+ * Sign-in state. `session` stays null until the server has answered (a failed request is retried), so the app can
+ * show a neutral state instead of flashing the dashboard before the sign-in page.
+ */
+export function useSession() {
+  const [session, setSession] = useState<AuthSession | null>(null);
+
+  useEffect(() => {
+    let closed = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const load = () => {
+      getJson<AuthSession>('api/auth/session')
+        .then((s) => {
+          if (!closed) setSession(s);
+        })
+        .catch(() => {
+          if (!closed) retry = setTimeout(load, SESSION_RETRY_MS);
+        });
+    };
+    load();
+    const off = onUnauthorized(() => setSession((s) => (s?.authRequired ? { ...s, authenticated: false, username: null } : s)));
+    return () => {
+      closed = true;
+      clearTimeout(retry);
+      off();
+    };
+  }, []);
+
+  const signedIn = useCallback((username: string) => setSession({ authRequired: true, authenticated: true, username }), []);
+  const signedOut = useCallback(() => setSession({ authRequired: true, authenticated: false, username: null }), []);
+  return { session, signedIn, signedOut };
+}
 
 /** Live overview via Server-Sent Events, falling back to polling when the stream drops. */
 export function useOverview() {

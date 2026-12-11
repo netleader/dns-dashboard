@@ -18,9 +18,13 @@ services:
       SYNC_USERNAME: ${SYNC_USERNAME}
       SYNC_PASSWORD: ${SYNC_PASSWORD}
       ORIGIN: dns1
-      # Optional built-in Basic Auth. Leave empty when a reverse proxy already authenticates.
+      # Optional built-in sign-in page. Leave AUTH_USERNAME empty and drop the secret when a reverse proxy
+      # already authenticates. The password is read from a Docker secret (file ./secrets/dns_dashboard_password).
       AUTH_USERNAME: ${AUTH_USERNAME:-}
-      AUTH_PASSWORD: ${AUTH_PASSWORD:-}
+      AUTH_PASSWORD_FILE: /run/secrets/dns_dashboard_password
+      SESSION_DAYS: 30
+    secrets:
+      - dns_dashboard_password
     volumes:
       - dns-dashboard-data:/data
     networks:
@@ -40,3 +44,7 @@ networks:
 
 volumes:
   dns-dashboard-data:
+
+secrets:
+  dns_dashboard_password:
+    file: ./secrets/dns_dashboard_password

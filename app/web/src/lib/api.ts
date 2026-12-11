@@ -117,18 +117,55 @@ export interface BlockedServicesSettings {
 export class ApiError extends Error {
   /** Parsed JSON error body, when the server sent one. */
   readonly data?: unknown;
+  /** HTTP status of the response. */
+  readonly status?: number;
 
-  constructor(message: string, data?: unknown) {
+  constructor(message: string, data?: unknown, status?: number) {
     super(message);
     this.data = data;
+    this.status = status;
   }
+}
+
+/** `GET api/auth/session`. */
+export interface AuthSession {
+  authRequired: boolean;
+  authenticated: boolean;
+  username: string | null;
+}
+
+const unauthorizedListeners = new Set<() => void>();
+
+/** Calls `fn` whenever an API request answers 401 (session expired or revoked). Returns the unsubscribe function. */
+export function onUnauthorized(fn: () => void): () => void {
+  unauthorizedListeners.add(fn);
+  return () => unauthorizedListeners.delete(fn);
+}
+
+function notifyUnauthorized(res: Response) {
+  if (res.status === 401) for (const fn of [...unauthorizedListeners]) fn();
 }
 
 /** All URLs are relative so they also resolve below a reverse proxy path prefix. */
 export async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   const res = await fetch(path, { signal });
-  if (!res.ok) throw new ApiError((await res.text()) || res.statusText);
+  if (!res.ok) {
+    notifyUnauthorized(res);
+    throw new ApiError((await res.text()) || res.statusText, undefined, res.status);
+  }
   return res.json() as Promise<T>;
+}
+
+/** Signs in; a wrong password is an `ApiError` (status 401) and does not count as an expired session. */
+export async function signIn(username: string, password: string): Promise<{ ok: boolean; username: string }> {
+  const res = await fetch('api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  });
+  const data = (await res.json().catch(() => ({}))) as { ok: boolean; username: string; error?: string };
+  if (!res.ok) throw new ApiError(data.error ?? res.statusText, data, res.status);
+  return data;
 }
 
 export function postJson<T = ActionResult>(path: string, body?: unknown): Promise<T> {
@@ -148,7 +185,10 @@ export async function sendJson<T = ActionResult>(method: string, path: string, b
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   const data = (await res.json().catch(() => ({}))) as T & { error?: string };
-  if (!res.ok) throw new ApiError(data.error ?? res.statusText, data);
+  if (!res.ok) {
+    notifyUnauthorized(res);
+    throw new ApiError(data.error ?? res.statusText, data, res.status);
+  }
   return data;
 }
 
