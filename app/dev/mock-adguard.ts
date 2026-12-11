@@ -4,6 +4,8 @@ import { createSocket } from 'node:dgram';
 import { type IncomingMessage, type ServerResponse, createServer } from 'node:http';
 
 const HOUR = 3600_000;
+/** Version of the mock release channel; the mock servers start one version behind. */
+const LATEST_RELEASE = 'v0.107.66';
 
 const CLIENTS = [
   ['192.168.1.20', 'MacBook-Pro'],
@@ -167,7 +169,7 @@ class MockAdGuard {
     stats: { enabled: true, interval: 24 * HOUR, ignored: [] as string[] },
   };
   dnsConfig = initialDnsConfig();
-  readonly started = Date.now() - rand(2, 9) * 24 * HOUR;
+  started = Date.now() - rand(2, 9) * 24 * HOUR;
   filters: MockFilter[] = FILTERS.map((f) => ({ ...f, enabled: true, last_updated: new Date(Date.now() - rand(1, 5) * HOUR).toISOString() }));
   whitelistFilters: MockFilter[] = [];
   nextFilterId = 100;
@@ -178,11 +180,22 @@ class MockAdGuard {
   ];
 
   readonly share: number;
-  readonly version: string;
+  version: string;
+  /** Like AdGuard's Docker image: the built-in update check is off and the server cannot update itself. */
+  readonly dockerLike: boolean;
 
-  constructor(share: number, version: string) {
+  /** Reports another version after a few seconds, like a finished update and restart. */
+  scheduleVersion(version: string, delayMs = 6000) {
+    setTimeout(() => {
+      this.version = version;
+      this.started = Date.now();
+    }, delayMs);
+  }
+
+  constructor(share: number, version: string, dockerLike = false) {
     this.share = share;
     this.version = version;
+    this.dockerLike = dockerLike;
     const now = Date.now();
     for (let t = now - 24 * HOUR; t < now; t += 1000) this.generate(t, 1);
     setInterval(() => this.generate(Date.now(), 1), 1000);
@@ -384,7 +397,12 @@ class MockAdGuard {
       case 'POST /control/test_upstream_dns':
         return testUpstreams(body);
       case 'POST /control/version.json':
-        return { disabled: false, new_version: this.version === 'v0.107.65' ? 'v0.107.66' : '', can_autoupdate: true };
+        if (this.dockerLike) return { disabled: true };
+        return { disabled: false, new_version: this.version === LATEST_RELEASE ? '' : LATEST_RELEASE, can_autoupdate: true };
+      case 'POST /control/update':
+        // Native install: downloads the new binary and restarts; the new version shows up a few seconds later.
+        this.scheduleVersion(LATEST_RELEASE);
+        return 'OK';
       case 'GET /control/safebrowsing/status':
         return { enabled: this.general.safebrowsing };
       case 'GET /control/parental/status':
@@ -581,12 +599,31 @@ function serveDns(port: number, delay: [number, number]) {
   sock.bind(port, '127.0.0.1');
 }
 
-const dns1 = new MockAdGuard(0.9, 'v0.107.66');
-const dns2 = new MockAdGuard(0.5, 'v0.107.66');
+const dns1 = new MockAdGuard(0.9, 'v0.107.65');
+const dns2 = new MockAdGuard(0.5, 'v0.107.65', true);
 serve(dns1, 3101);
 serve(dns2, 3102);
 serveDns(5301, [6, 18]);
 serveDns(5302, [2, 6]);
+
+// Release channel (UPDATE_CHECK_URL) and the update webhook of the Docker-like server (DNS2_UPDATE_URL).
+createServer(async (req, res) => {
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  await readBody(req);
+  if (req.method === 'GET' && url.pathname === '/release/version.json') {
+    return send(res, { version: LATEST_RELEASE, announcement: `AdGuard Home ${LATEST_RELEASE} is out`, announcement_url: 'https://example.com/release' });
+  }
+  if (req.method === 'POST' && url.pathname === '/v1/update') {
+    // Like Watchtower: answers after the update finished.
+    setTimeout(() => {
+      dns2.version = LATEST_RELEASE;
+      dns2.started = Date.now();
+      send(res, { updated: 1 });
+    }, 6000);
+    return;
+  }
+  send(res, undefined);
+}).listen(3190);
 
 let syncCount = 0;
 let syncRunning = false;
@@ -626,4 +663,4 @@ createServer(async (req, res) => {
   send(res, undefined);
 }).listen(3180);
 
-console.log('Mock AdGuard Home: DNS1 http://127.0.0.1:3101 (dns :5301), DNS2 http://127.0.0.1:3102 (dns :5302), Sync http://127.0.0.1:3180');
+console.log('Mock AdGuard Home: DNS1 http://127.0.0.1:3101 (dns :5301), DNS2 http://127.0.0.1:3102 (dns :5302), Sync http://127.0.0.1:3180, release channel/webhook http://127.0.0.1:3190');

@@ -4,6 +4,7 @@ import type { StatsQueries } from './db/queries.ts';
 import { HOUR_MS } from './db/history.ts';
 import { type DriftReport, computeDrift } from './drift.ts';
 import type { Poller, ServerState } from './poller.ts';
+import { updateMethod } from './update.ts';
 
 /** Maps client IPs / ClientIDs to friendly names from both servers and the history. */
 export function clientNameResolver(servers: ServerState[], known?: Map<string, string>) {
@@ -21,7 +22,7 @@ export function protectionState(s: ServerState, now = Date.now()) {
   return { enabled, pausedUntil: enabled === false && left > 0 ? now + left : null };
 }
 
-export function serverSummary(s: ServerState, originId: string, now = Date.now()) {
+export function serverSummary(s: ServerState, originId: string, now = Date.now(), latestRelease?: string) {
   const c = s.stats ? counters([s.stats]) : null;
   return {
     id: s.cfg.id,
@@ -35,7 +36,9 @@ export function serverSummary(s: ServerState, originId: string, now = Date.now()
     version: s.status?.version ?? null,
     running: s.status?.running ?? null,
     startTime: s.status?.start_time ?? null,
-    updateAvailable: updateAvailable(s),
+    updateAvailable: updateAvailable(s, latestRelease),
+    updateMethod: updateMethod(s),
+    update: s.update ?? null,
     protection: protectionState(s, now),
     dns: s.dns ?? null,
     stats: c,
@@ -56,7 +59,7 @@ export class OverviewBuilder {
   build(now = Date.now()) {
     const { poller } = this;
     this.drift = computeDrift(poller.servers, now);
-    this.alerts = computeAlerts(poller.servers, poller.sync, this.drift, now);
+    this.alerts = computeAlerts(poller.servers, poller.sync, this.drift, now, poller.latestRelease);
     const originId = poller.originId();
     const withStats: ServerStats[] = poller.servers.filter((s) => s.stats).map((s) => ({ id: s.cfg.id, stats: s.stats! }));
     const name = clientNameResolver(poller.servers, this.stats?.knownClientNames());
@@ -73,7 +76,7 @@ export class OverviewBuilder {
     return {
       updatedAt: now,
       originId,
-      servers: poller.servers.map((s) => serverSummary(s, originId, now)),
+      servers: poller.servers.map((s) => serverSummary(s, originId, now, poller.latestRelease)),
       combined: {
         ...counters(withStats.map((s) => s.stats)),
         activeClients: Math.max(recentClients, topClients.length),

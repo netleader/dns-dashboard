@@ -1,5 +1,5 @@
-import { CheckCircle2, ChevronRight, Eraser, GitCompare, ListFilter, RefreshCw, ShieldCheck, XCircle } from 'lucide-react';
-import { useState } from 'react';
+import { ArrowUpCircle, CheckCircle2, ChevronRight, Eraser, GitCompare, ListFilter, RefreshCw, ShieldCheck, XCircle } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { useToast } from '../components/bits';
 import { serverTone } from '../components/Header';
 import { Badge, Button, Card, CardHeader, Dot, Empty, ErrorNote, Skeleton, cx } from '../components/ui';
@@ -10,6 +10,7 @@ import { type Key, t } from '../lib/i18n';
 
 export function ServersPage({ o }: { o: Overview | null }) {
   const { data, error, reload } = useApi<ServersResponse>('api/servers', 15_000);
+  const [confirm, setConfirm] = useState<ServerDetail | null>(null);
   if (error) return <ErrorNote>{error}</ErrorNote>;
   if (!data || !o)
     return (
@@ -18,14 +19,28 @@ export function ServersPage({ o }: { o: Overview | null }) {
         <Skeleton className="h-96 rounded-xl" />
       </div>
     );
+  // The overview (live via SSE) carries the freshest update progress.
+  const servers = data.servers.map((s) => {
+    const live = o.servers.find((x) => x.id === s.id);
+    return live ? { ...s, updateAvailable: live.updateAvailable, updateMethod: live.updateMethod, update: live.update } : s;
+  });
+  const updating = servers.some((s) => s.update?.state === 'running');
   return (
     <div className="space-y-5">
       <Actions onDone={reload} sync={data.sync} />
       <div className="grid gap-5 lg:grid-cols-2">
-        {data.servers.map((s) => (
-          <ServerCard key={s.id} s={s} />
+        {servers.map((s) => (
+          <ServerCard key={s.id} s={s} updating={updating} onUpdate={() => setConfirm(s)} />
         ))}
       </div>
+      {confirm && (
+        <UpdateDialog
+          s={confirm}
+          alone={servers.length >= 2 && !servers.some((x) => x.id !== confirm.id && x.online)}
+          onClose={() => setConfirm(null)}
+          onDone={reload}
+        />
+      )}
       <div className="grid gap-5 lg:grid-cols-5">
         <SyncCard sync={data.sync} servers={data.servers} />
         <DriftCard areas={data.drift.areas} servers={data.servers} checkedAt={data.drift.checkedAt} />
@@ -59,11 +74,61 @@ function Actions({ onDone, sync }: { onDone: () => void; sync: ServersResponse['
       <Button icon={<ListFilter className="size-4" />} loading={busy === 'filters'} onClick={() => run('filters', 'api/actions/filters-refresh', t('sv.toast.filters'))}>
         {t('sv.refreshFilters')}
       </Button>
+      <Button icon={<ArrowUpCircle className="size-4" />} loading={busy === 'update-check'} onClick={() => run('update-check', 'api/actions/update-check', t('sv.toast.updateCheck'))}>
+        {t('sv.checkUpdates')}
+      </Button>
       {sync.configured && (
         <Button icon={<RefreshCw className="size-4" />} loading={busy === 'sync' || sync.running} onClick={() => run('sync', 'api/actions/sync', t('sv.toast.sync'))}>
           {t('sv.syncNow')}
         </Button>
       )}
+    </div>
+  );
+}
+
+function UpdateDialog({ s, alone, onClose, onDone }: { s: ServerDetail; alone: boolean; onClose: () => void; onDone: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const toast = useToast();
+  const confirmUpdate = async () => {
+    setBusy(true);
+    try {
+      await postJson('api/actions/update', alone ? { server: s.id, force: true } : { server: s.id });
+      onDone();
+    } catch (err) {
+      toast('critical', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+      onClose();
+    }
+  };
+  const dialog = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const on = (e: KeyboardEvent) => e.key === 'Escape' && !busy && onClose();
+    window.addEventListener('keydown', on);
+    return () => window.removeEventListener('keydown', on);
+  }, [busy, onClose]);
+  useEffect(() => {
+    // Focus the safe choice, and give focus back to the button that opened the dialog.
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialog.current?.querySelector<HTMLElement>('[data-cancel]')?.focus();
+    return () => opener?.focus();
+  }, []);
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <button aria-label={t('common.close')} tabIndex={-1} disabled={busy} className="absolute inset-0 bg-black/60" onClick={onClose} />
+      <div ref={dialog} role="dialog" aria-modal="true" aria-label={t('sv.update.title', { name: s.name })} className="relative w-full max-w-md space-y-3 rounded-xl border border-line bg-page p-5">
+        <h3 className="text-[15px] font-semibold">{t('sv.update.title', { name: s.name })}</h3>
+        <p className="text-[13px] text-ink-2">{t('sv.update.warn', { name: s.name })}</p>
+        {alone && <p className="rounded-lg bg-critical/12 px-3 py-2 text-[13px]">{t('sv.update.noOther')}</p>}
+        <div className="flex justify-end gap-2">
+          <Button variant="ghost" data-cancel disabled={busy} onClick={onClose}>
+            {t('sv.update.cancel')}
+          </Button>
+          <Button variant="primary" loading={busy} onClick={() => void confirmUpdate()}>
+            {t('sv.update.confirm')}
+          </Button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -87,7 +152,7 @@ function parseUpstream(line: string): { upstream: string; domains: string[] } {
   return { upstream: m[2].trim() === '#' ? '' : m[2].trim(), domains: m[1].split('/').filter(Boolean) };
 }
 
-function ServerCard({ s }: { s: ServerDetail }) {
+function ServerCard({ s, updating, onUpdate }: { s: ServerDetail; updating: boolean; onUpdate: () => void }) {
   const now = useNow(30_000);
   const [showLists, setShowLists] = useState(false);
   const tone = serverTone(s);
@@ -113,6 +178,35 @@ function ServerCard({ s }: { s: ServerDetail }) {
           {s.version ?? '–'}
           {s.updateAvailable && <span className="ml-2 text-xs text-warning">{t('sv.available', { v: s.updateAvailable })}</span>}
         </Row>
+        {s.update?.state === 'running' && (
+          <Row label={t('sv.update.label')}>
+            <span className="inline-flex items-center gap-1 text-warning">
+              <RefreshCw className="size-3.5 animate-spin" />
+              {t('sv.update.running', { v: s.update.to })}
+            </span>
+          </Row>
+        )}
+        {s.update?.state === 'done' && (
+          <Row label={t('sv.update.label')}>
+            <span className="text-good">{t('sv.update.done', { v: s.update.to })}</span>
+          </Row>
+        )}
+        {s.update?.state === 'failed' && (
+          <Row label={t('sv.update.label')}>
+            <span className="text-critical">{t('sv.update.failed', { e: s.update.error ?? '' })}</span>
+          </Row>
+        )}
+        {s.updateAvailable && s.update?.state !== 'running' && (
+          <div className="border-t border-line py-2 text-[13px]">
+            {s.updateMethod ? (
+              <Button icon={<ArrowUpCircle className="size-4" />} disabled={updating} onClick={onUpdate}>
+                {t('sv.update.button', { v: s.updateAvailable })}
+              </Button>
+            ) : (
+              <span className="text-xs text-ink-3">{t('sv.update.hint', { v: `${s.id.toUpperCase()}_UPDATE_URL` })}</span>
+            )}
+          </div>
+        )}
         <Row label={t('sv.uptime')}>{s.startTime ? fmtDuration(now - s.startTime) : '–'}</Row>
         <Row label={t('sv.dns')}>{s.dns?.ok ? fmtMs(s.dns.ms) : <span className="text-critical">{s.dns?.error ?? '–'}</span>}</Row>
         <Row label={t('sv.protection')}>{s.protection.enabled ? onOff(true) : s.protection.pausedUntil ? t('sv.pausedUntil', { t: fmtTime(s.protection.pausedUntil, true) }) : onOff(false)}</Row>

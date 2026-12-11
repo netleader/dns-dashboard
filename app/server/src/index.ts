@@ -11,6 +11,7 @@ import { type Overview, OverviewBuilder } from './overview.ts';
 import { Poller } from './poller.ts';
 import { redactUrl } from './redact.ts';
 import { registerApi } from './routes/api.ts';
+import { Updater } from './update.ts';
 import { registerSecurity } from './security.ts';
 import { registerStatic } from './static.ts';
 
@@ -28,11 +29,13 @@ const stats = new StatsQueries(history);
 const poller = new Poller(config, history);
 const builder = new OverviewBuilder(poller, stats);
 const ingestor = new Ingestor(history, poller);
+const updater = new Updater(poller, { onChange: () => publish() });
 
 let overview: Overview = builder.build();
 const listeners = new Set<(o: Overview) => void>();
 const publish = () => {
   try {
+    updater.observe();
     overview = builder.build();
   } catch (err) {
     console.error('overview failed:', errorMessage(err));
@@ -60,6 +63,7 @@ if (!config.auth) {
 
 await registerApi(app, {
   poller,
+  updater,
   overview: builder,
   stats,
   getOverview: () => overview,
@@ -73,6 +77,10 @@ await registerApi(app, {
 });
 registerStatic(app, process.env.WEB_DIST ?? fileURLToPath(new URL('../../web/dist', import.meta.url)));
 
+for (const s of config.servers) {
+  const method = s.updateUrl ? `webhook (${redactUrl(s.updateUrl)})` : 'adguard (if AdGuard Home supports it)';
+  console.log(`${s.name}: update method ${method}`);
+}
 poller.start();
 ingestor.start();
 await app.listen({ host: '0.0.0.0', port: config.port });

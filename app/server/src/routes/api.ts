@@ -5,6 +5,7 @@ import { RANGES, type RangeKey, type StatsQueries, windowFor } from '../db/queri
 import { errorMessage } from '../http.ts';
 import { type Overview, type OverviewBuilder, clientNameResolver, serverSummary } from '../overview.ts';
 import type { Poller, ServerState } from '../poller.ts';
+import { Updater } from '../update.ts';
 import { type LogEntry, filterListNames, normalizeItem } from '../querylog.ts';
 import { parseUserRules } from '../settings/rules.ts';
 import { parseIds, parseSchedule, serviceCatalogue } from '../settings/blocked-services.ts';
@@ -36,6 +37,8 @@ interface Deps {
   /** Re-polls after an action and pushes the fresh overview to all SSE clients. */
   refresh: () => Promise<void>;
   subscribe: (fn: (o: Overview) => void) => () => void;
+  /** Starts and follows updates; defaults to a new Updater for the poller. */
+  updater?: Updater;
 }
 
 function rangeParam(v: unknown): RangeKey {
@@ -44,6 +47,7 @@ function rangeParam(v: unknown): RangeKey {
 
 export async function registerApi(app: FastifyInstance, d: Deps) {
   const { poller } = d;
+  const updater = d.updater ?? new Updater(poller);
   const serverIds = (v: unknown) => {
     const all = poller.servers.map((s) => s.cfg.id);
     return typeof v === 'string' && all.includes(v) ? [v] : all;
@@ -223,7 +227,7 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
             stale: f.enabled && isStale(f.last_updated, interval, now),
           }));
         return {
-          ...serverSummary(s, originId, now),
+          ...serverSummary(s, originId, now, poller.latestRelease),
           configAt: s.configAt ?? null,
           dnsInfo: s.dnsInfo ?? null,
           filtering: s.filtering
@@ -517,6 +521,19 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
     } catch (err) {
       return reply.code(502).send({ error: errorMessage(err) });
     }
+  });
+
+  app.post<{ Body: { server?: unknown; force?: unknown } }>('/api/actions/update', async (req, reply) => {
+    const started = updater.start(req.body?.server, req.body?.force === true);
+    if (!started.ok) return reply.code(started.status).send({ error: started.error });
+    // The progress is part of the overview; push it right away.
+    await d.refresh().catch(() => undefined);
+    return reply.code(202).send({ ok: true });
+  });
+
+  app.post('/api/actions/update-check', async (_req, reply) => {
+    const results = await updater.check();
+    return finish(reply, { results });
   });
 
   app.post<{ Body: { domain?: string; action?: string } }>('/api/actions/rule', async (req, reply) => {

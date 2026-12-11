@@ -42,6 +42,8 @@ Everything is configured with environment variables. Every variable also accepts
 | `DNS{n}_PASSWORD` | no | – | text | Password; requires `DNS{n}_USERNAME` |
 | `DNS{n}_COLOR` | no | built-in palette | CSS colour | Colour in charts |
 | `DNS{n}_DNS_ADDRESS` | no | host of the URL | host or host:port | Address of the port-53 probe |
+| `DNS{n}_UPDATE_URL` | no | – | http(s) URL | Webhook that updates this server (e.g. Watchtower's HTTP API); enables the update button for Docker installs |
+| `DNS{n}_UPDATE_TOKEN` | no | – | text | Sent as `Authorization: Bearer <token>` to `DNS{n}_UPDATE_URL`; requires it, never logged or shown |
 | `SYNC_URL` | no | – | http(s) URL | AdGuard Home Sync API |
 | `SYNC_USERNAME` / `SYNC_PASSWORD` | no | – | text | Sync login; only together |
 | `ORIGIN` | no | `auto` | `auto`, `dns1` … `dns4` | Server that receives custom rules. `auto` takes it from AdGuard Home Sync |
@@ -51,6 +53,7 @@ Everything is configured with environment variables. Every variable also accepts
 | `HISTORY_HOURLY_DAYS` | no | 365 | 7–1825 | Days hourly values are kept |
 | `DNS_PROBE_DOMAIN` | no | `example.com` | domain | Domain resolved by the DNS probe |
 | `DNS_PROBE_INTERVAL` | no | 60 | 10–3600 s | Seconds between probes |
+| `UPDATE_CHECK_URL` | no | `https://static.adtidy.org/adguardhome/release/version.json` | http(s) URL | Release channel (JSON with `version`) for servers without a working built-in update check |
 | `AUTH_USERNAME` / `AUTH_PASSWORD` | no | – | text | Built-in sign-in page with sessions; only together. Basic Auth stays accepted for API clients |
 | `SESSION_DAYS` | no | 30 | 1–365 | Days a sign-in session stays valid |
 | `PORT` | no | 8099 | 1–65535 | Listen port |
@@ -79,6 +82,42 @@ The dashboard can pause protection and write allow and block rules on all your D
 
 - **DNS probe:** the dashboard regularly resolves `DNS_PROBE_DOMAIN` directly on port 53 (`DNS_PROBE_INTERVAL`). These queries appear in the query log. To hide them, add a client for the Docker host's IP in AdGuard Home and enable "Ignore in query log" and "Ignore in statistics".
 - **History and data:** AdGuard Home only provides hourly values for the last 24 hours. The dashboard stores them itself in `/data/history.db`, so longer ranges fill up over time. Individual queries are kept in `/data/raw.db` (7 days by default) and can be left out of backups. Mount `/data` as a volume (the compose file uses a named volume) and back up `history.db`.
+
+## Updating AdGuard Home from the dashboard
+
+The "Servers & sync" page shows when a newer AdGuard Home version exists and can start the update. Updating restarts DNS on that server, so only one server is updated at a time and the dashboard asks for confirmation (and warns when no other server is online). The method is chosen per server:
+
+- **Native install (`adguard`):** when AdGuard Home reports `can_autoupdate: true`, the dashboard calls its own `POST /control/update`. Nothing to configure.
+- **Docker install (`webhook`):** the container cannot replace its own image. Set `DNS{n}_UPDATE_URL` (and optionally `DNS{n}_UPDATE_TOKEN`, or `DNS{n}_UPDATE_TOKEN_FILE` for a Docker secret). The URL must not contain embedded credentials (`user:pass@`); the token goes in `DNS{n}_UPDATE_TOKEN`. The dashboard sends `POST <url>` with an empty body and `Authorization: Bearer <token>`. Any endpoint answering 2xx works. The documented setup is [Watchtower](https://github.com/nicholas-fedor/watchtower) in HTTP API mode, scoped to the AdGuard container by a label. The request may take up to 10 minutes, the update counts as failed after that.
+
+The official AdGuard Home image disables the built-in update check, so for such servers the dashboard reads the latest version from the release channel (`UPDATE_CHECK_URL`, every 6 hours and on "Check for updates").
+
+Watchtower example (`containrrr/watchtower` was archived in December 2025; `nickfedor/watchtower` is the maintained fork). Watchtower must run on the Docker host of the AdGuard container and be reachable from the dashboard:
+
+```yaml
+services:
+  adguardhome:
+    image: adguard/adguardhome:latest
+    labels:
+      - com.centurylinklabs.watchtower.enable=true   # only this container is updated
+  watchtower:
+    image: nickfedor/watchtower
+    restart: unless-stopped
+    environment:
+      WATCHTOWER_HTTP_API_UPDATE: "true"
+      WATCHTOWER_HTTP_API_TOKEN: /run/secrets/watchtower_token   # Watchtower reads the token from this file
+      WATCHTOWER_LABEL_ENABLE: "true"
+    secrets:
+      - watchtower_token
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+
+secrets:
+  watchtower_token:
+    file: ./secrets/watchtower_token
+```
+
+Then set `DNS1_UPDATE_URL=http://watchtower:8080/v1/update` and `DNS1_UPDATE_TOKEN_FILE=/run/secrets/watchtower_token` on the dashboard, mounting the same secret file (same value as Watchtower's token). The dashboard itself never gets access to the Docker socket.
 
 ## Updating
 
@@ -135,6 +174,7 @@ Dockerfile, compose.yaml     image and example deployment
 app/server/                  Node 24 + Fastify, TypeScript (runs via type stripping, no build step)
   src/config.ts              environment configuration and validation
   src/security.ts            Sign-in sessions, throttle, Basic Auth for API clients, cross-site protection
+  src/update.ts              starts AdGuard Home updates and follows their progress
   src/poller.ts              polls AdGuard Home, Sync and DNS (port 53)
   src/db/                    SQLite history: ingest, rollups, statistics queries
   src/routes/api.ts          REST + server-sent events + actions

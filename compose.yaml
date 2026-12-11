@@ -18,6 +18,12 @@ services:
       SYNC_USERNAME: ${SYNC_USERNAME}
       SYNC_PASSWORD: ${SYNC_PASSWORD}
       ORIGIN: dns1
+      # Optional: update a Docker-installed AdGuard Home from the dashboard (e.g. Watchtower's HTTP API, see README).
+      # DNS1_UPDATE_URL: http://watchtower:8080/v1/update
+      # The token is a Docker secret (file ./secrets/watchtower_token); also uncomment it under secrets below.
+      # DNS1_UPDATE_TOKEN_FILE: /run/secrets/watchtower_token
+      # Release channel for servers without a working built-in update check (default shown).
+      # UPDATE_CHECK_URL: https://static.adtidy.org/adguardhome/release/version.json
       # Optional built-in sign-in page. Leave AUTH_USERNAME empty and drop the secret when a reverse proxy
       # already authenticates. The password is read from a Docker secret (file ./secrets/dns_dashboard_password).
       AUTH_USERNAME: ${AUTH_USERNAME:-}
@@ -25,6 +31,7 @@ services:
       SESSION_DAYS: 30
     secrets:
       - dns_dashboard_password
+      # - watchtower_token
     volumes:
       - dns-dashboard-data:/data
     networks:
@@ -48,3 +55,5 @@ volumes:
 secrets:
   dns_dashboard_password:
     file: ./secrets/dns_dashboard_password
+  # watchtower_token:
+  #   file: ./secrets/watchtower_token
