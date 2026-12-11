@@ -295,6 +295,13 @@ interface FakeOptions {
   pullError?: string;
   createFails?: { status: number; message: string };
   startFails?: { status: number; message: string };
+  /** Docker answers an error status for these operations (keyed by op, e.g. 'stop:old'); nothing happens. */
+  fail?: Record<string, { status: number; message: string }>;
+  /**
+   * The operation (keyed by op) is carried out by Docker, but the answer is lost: the transport rejects with a Node
+   * system error of this code (e.g. a timeout or a reset connection).
+   */
+  dropAnswer?: Record<string, { code: string; message: string }>;
 }
 
 /** Adds ':latest' to a reference without tag (the part after the last '/' has no ':'). */
@@ -340,6 +347,13 @@ function fakeDocker(opts: FakeOptions = {}) {
   const role = (c: Json) => roles.get(c.Id) ?? '?';
 
   async function transport(req: { method: string; path: string; body?: unknown }) {
+    const res = await handle(req);
+    const drop = opts.dropAnswer?.[calls[calls.length - 1].op];
+    if (drop) throw Object.assign(new Error(drop.message), { code: drop.code, errno: -1, syscall: 'read' });
+    return res;
+  }
+
+  async function handle(req: { method: string; path: string; body?: unknown }) {
     const method = req.method.toUpperCase();
     const url = new URL(req.path, 'http://docker');
     const path = decodeURIComponent(url.pathname).replace(/^\/v\d+(\.\d+)?(?=\/)/, '');
@@ -428,6 +442,11 @@ function fakeDocker(opts: FakeOptions = {}) {
       const c = findContainer(m[1]);
       const action = m[2] ?? '';
       const r = c ? role(c) : '?';
+      /** Injected Docker error for the current operation (opts.fail). */
+      const injected = () => {
+        const f = opts.fail?.[call.op];
+        return f ? fail(f.status, f.message) : undefined;
+      };
       if (method === 'GET' && action === '/json') {
         call.op = `inspect:${r}`;
         return c ? ok(200, c) : fail(404, `No such container: ${m[1]}`);
@@ -435,6 +454,8 @@ function fakeDocker(opts: FakeOptions = {}) {
       if (method === 'POST' && action === '/stop') {
         call.op = `stop:${r}`;
         if (!c) return fail(404, `No such container: ${m[1]}`);
+        const f = injected();
+        if (f) return f;
         if (!c.State.Running) return ok(304);
         c.State = { ...c.State, Status: 'exited', Running: false };
         return ok(204);
@@ -443,6 +464,8 @@ function fakeDocker(opts: FakeOptions = {}) {
         const to = url.searchParams.get('name') ?? '';
         call.op = `rename:${r}->${to.startsWith(`${NAME}-old-`) ? `${NAME}-old-*` : to}`;
         if (!c) return fail(404, `No such container: ${m[1]}`);
+        const f = injected();
+        if (f) return f;
         const clash = containers.find((x) => x.Name === `/${to}` && x !== c);
         if (clash) return fail(409, `Conflict. The container name "/${to}" is already in use by container "${clash.Id}".`);
         c.Name = `/${to}`;
@@ -452,6 +475,8 @@ function fakeDocker(opts: FakeOptions = {}) {
         call.op = `start:${r}`;
         if (!c) return fail(404, `No such container: ${m[1]}`);
         if (r === 'new' && opts.startFails) return fail(opts.startFails.status, opts.startFails.message);
+        const f = injected();
+        if (f) return f;
         if (c.State.Running) return ok(304);
         c.State = { ...c.State, Status: 'running', Running: true };
         return ok(204);
@@ -459,7 +484,9 @@ function fakeDocker(opts: FakeOptions = {}) {
       if (method === 'DELETE' && action === '') {
         call.op = `remove:${r}`;
         if (!c) return fail(404, `No such container: ${m[1]}`);
-        const force = ['1', 'true'].includes(url.searchParams.get('force') ?? '');
+        const f = injected();
+        if (f) return f;
+        const force =['1', 'true'].includes(url.searchParams.get('force') ?? '');
         if (c.State.Running && !force) return fail(409, `You cannot remove a running container ${c.Id}. Stop the container before attempting removal or force remove`);
         containers.splice(containers.indexOf(c), 1);
         return ok(204);
@@ -801,5 +828,200 @@ for (const [label, hostname] of [
     const fake = fakeDocker();
     await rejectsWith(run(fake, { hostname }), /./);
     assertUntouched(fake);
+  });
+}
+
+// ================================================================ review decisions R-1 to R-7 (comment on #50)
+
+const START_ERROR =
+  'driver failed programming external connectivity on endpoint adguardhome (3e1f): Bind for 0.0.0.0:53 failed: port is already allocated';
+const CREATE_ERROR = 'invalid mount config for type "volume": invalid mount path: \'opt/adguardhome/work\' mount path must be absolute';
+
+// ---------------------------------------------------------------- R-1 (AC-7): stop failures
+
+for (const [label, fakeOpts, needle] of [
+  [
+    'Docker answers an error status',
+    { fail: { 'stop:old': { status: 500, message: `cannot stop container: ${OLD_ID}: tried to kill container, but did not receive an exit event` } } },
+    'tried to kill container, but did not receive an exit event',
+  ],
+  [
+    'the stop request times out',
+    { dropAnswer: { 'stop:old': { code: 'ETIMEDOUT', message: 'no answer from Docker within 300 s' } } },
+    'no answer from Docker within 300 s',
+  ],
+] as Array<[string, FakeOptions, string]>) {
+  test(`AC-7 (R-1): when stopping fails (${label}), the old container is started again, nothing is renamed, created or removed, and it rejects with the stop error`, async () => {
+    const fake = fakeDocker(fakeOpts);
+    await rejectsWith(run(fake), needle);
+
+    assert.deepEqual(fake.mutations(), ['pull:adguard/adguardhome|latest', 'stop:old', 'start:old']);
+    const start = fake.calls.find((c) => c.op === 'start:old');
+    assert.ok(
+      start?.path === `/containers/${OLD_ID}/start` || start?.path === `/containers/${NAME}/start`,
+      `start addresses the old container: ${start?.path}`,
+    );
+    assert.equal(fake.containers.length, 1);
+    const c = fake.find(NAME);
+    assert.equal(c?.Id, OLD_ID, 'the old container keeps its name');
+    assert.equal(c?.State.Running, true, 'the old container runs (again)');
+  });
+}
+
+// ---------------------------------------------------------------- R-2 (AC-7): independent rollback steps
+
+test('AC-7 (R-2): when start and then removing the new container fail, the old one is still renamed back and started; the error names both', async () => {
+  const fake = fakeDocker({
+    startFails: { status: 500, message: START_ERROR },
+    // Docker removes the new container, but the answer is lost.
+    dropAnswer: { 'remove:new': { code: 'ECONNRESET', message: 'socket hang up while removing' } },
+  });
+  const text = await rejectsWith(run(fake), START_ERROR);
+
+  const ops = fake.mutations();
+  const failedStart = ops.indexOf('start:new');
+  assert.ok(failedStart > 0, `start:new expected: ${JSON.stringify(ops)}`);
+  assert.deepEqual(ops.slice(failedStart), ['start:new', 'remove:new', `rename:old->${NAME}`, 'start:old']);
+  assert.ok(text.includes('socket hang up while removing'), `the failed removal is reported: ${text}`);
+  assert.match(text, /remov|delet/i, `the failed rollback step is named: ${text}`);
+
+  assert.equal(fake.containers.length, 1);
+  const c = fake.find(NAME);
+  assert.equal(c?.Id, OLD_ID, 'the old container has its name back');
+  assert.equal(c?.State.Running, true, 'the old container runs again');
+});
+
+test('AC-7 (R-2): when renaming the old container back fails, it is still started; the error names the create error and the rename failure', async () => {
+  const renameError = 'Error when allocating new name: Conflict. The container name "/adguardhome" is reserved';
+  const fake = fakeDocker({
+    createFails: { status: 400, message: CREATE_ERROR },
+    fail: { [`rename:old->${NAME}`]: { status: 500, message: renameError } },
+  });
+  const text = await rejectsWith(run(fake), CREATE_ERROR);
+
+  assert.deepEqual(fake.mutations(), [
+    'pull:adguard/adguardhome|latest',
+    'stop:old',
+    `rename:old->${NAME}-old-*`,
+    `create:${NAME}`,
+    `rename:old->${NAME}`,
+    'start:old',
+  ]);
+  assert.ok(text.includes(renameError), `the failed rename is reported: ${text}`);
+  assert.equal(fake.containers.length, 1);
+  assert.equal(fake.containers[0].Id, OLD_ID);
+  assert.equal(fake.containers[0].State.Running, true, 'the old container runs again (under its temporary name)');
+});
+
+// ---------------------------------------------------------------- R-4 (AC-4): removal of the old container
+
+test('AC-4 (R-4): when only the final removal of the old container fails, updateContainer resolves with the new container id', async () => {
+  const fake = fakeDocker({
+    fail: { 'remove:old': { status: 409, message: `removal of container ${OLD_ID} is already in progress` } },
+  });
+  const result = await run(fake);
+
+  assert.equal(result, NEW_ID);
+  assert.equal(fake.mutations().at(-1), 'remove:old', 'the removal was attempted');
+  const current = fake.find(NAME);
+  assert.equal(current?.Id, NEW_ID);
+  assert.equal(current?.State.Running, true);
+});
+
+// ---------------------------------------------------------------- R-5 (AC-9): self-protection
+
+for (const hostname of [OLD_ID.slice(0, 1), OLD_ID.slice(0, 4), OLD_ID.slice(0, 11)]) {
+  test(`AC-9 (R-5): a dashboard hostname "${hostname}" shorter than 12 characters that prefixes the target id does not block the update`, async () => {
+    const fake = fakeDocker();
+    const result = await run(fake, { hostname });
+    assert.equal(result, NEW_ID);
+    assert.equal(fake.find(NAME)?.Id, NEW_ID);
+    assert.equal(fake.mutations().at(-1), 'remove:old');
+  });
+}
+
+test('AC-9 (R-5): a 12-hex-character dashboard hostname that prefixes the target id blocks the update', async () => {
+  const fake = fakeDocker();
+  await rejectsWith(run(fake, { hostname: OLD_ID.slice(0, 12) }), /./);
+  assertUntouched(fake);
+});
+
+test('AC-9 (R-5): a target whose Config.Hostname equals the dashboard\'s custom hostname is refused without stopping anything', async () => {
+  const fake = fakeDocker({ container: containerInspect({ config: { Hostname: 'dns-dashboard' } }) });
+  await rejectsWith(run(fake, { hostname: 'dns-dashboard' }), /./);
+  assertUntouched(fake);
+});
+
+test('AC-9 (R-5): a target with the dashboard\'s hostname is updated when it uses host networking', async () => {
+  const container: Json = containerInspect({
+    config: { Hostname: 'dns-dashboard' },
+    networks: { host: { ...structuredClone(LAN_ENDPOINT), IPAMConfig: null, Aliases: null, IPAddress: '', Gateway: '' } },
+  });
+  container.HostConfig.NetworkMode = 'host';
+  container.HostConfig.PortBindings = {};
+  const fake = fakeDocker({ container });
+  const result = await run(fake, { hostname: 'dns-dashboard' });
+  assert.equal(result, NEW_ID);
+  assert.equal(fake.find(NAME)?.Id, NEW_ID);
+});
+
+// ---------------------------------------------------------------- R-6 (AC-5): config fidelity
+
+test('AC-5 (R-6): ExposedPorts and Volumes are diffed per key: image keys are absent, user-added keys are present', async () => {
+  const fake = fakeDocker({
+    container: containerInspect({
+      config: {
+        ExposedPorts: { ...IMAGE_EXPOSED, '8080/tcp': {} },
+        Volumes: { ...IMAGE_VOLUMES, '/opt/adguardhome/logs': {} },
+      },
+    }),
+  });
+  await run(fake);
+  const body = fake.createCall()?.body as Json;
+  assert.ok(body, 'create was called with a body');
+  assert.deepEqual(body.ExposedPorts, { '8080/tcp': {} }, 'only the user-added port');
+  assert.deepEqual(body.Volumes, { '/opt/adguardhome/logs': {} }, 'only the user-added volume');
+});
+
+test('AC-5 (R-6): with NetworkMode container:<id> the create body has no Hostname, Domainname, ExposedPorts or NetworkingConfig and nothing is connected', async () => {
+  const sidecarOf = `container:${'9a'.repeat(32)}`;
+  const container: Json = containerInspect({
+    config: {
+      Hostname: 'agh-sidecar',
+      Domainname: 'lan',
+      ExposedPorts: { ...IMAGE_EXPOSED, '8080/tcp': {} },
+    },
+  });
+  container.HostConfig.NetworkMode = sidecarOf;
+  container.HostConfig.PortBindings = {};
+  const fake = fakeDocker({ container });
+  await run(fake);
+  const body = fake.createCall()?.body as Json;
+  assert.ok(body, 'create was called with a body');
+
+  assert.equal(body.HostConfig?.NetworkMode, sidecarOf);
+  for (const key of ['Hostname', 'Domainname', 'ExposedPorts', 'NetworkingConfig']) {
+    assert.equal(body[key], undefined, `${key} must not be sent with NetworkMode ${sidecarOf}`);
+  }
+  assert.deepEqual(fake.connects, [], 'no network connect call');
+  assert.ok(!fake.ops().some((op) => op.startsWith('connect:')), 'no network connect call');
+  assert.equal(fake.find(NAME)?.Id, NEW_ID);
+});
+
+// ---------------------------------------------------------------- R-7 (AC-8): more unreachable errors
+
+for (const [code, host, message] of [
+  ['ENOTFOUND', 'tcp://socket-proxy:2375', 'getaddrinfo ENOTFOUND socket-proxy'],
+  ['EHOSTUNREACH', 'tcp://10.0.0.7:2375', 'connect EHOSTUNREACH 10.0.0.7:2375'],
+  ['ETIMEDOUT', 'tcp://10.0.0.7:2375', 'connect ETIMEDOUT 10.0.0.7:2375'],
+  ['ECONNRESET', 'unix:///var/run/docker.sock', 'read ECONNRESET'],
+]) {
+  test(`AC-8 (R-7): a transport error ${code} rejects with "Cannot reach Docker at ${host}: <reason>"`, async () => {
+    const t = failingTransport(code, message);
+    const docker = new DockerClient(host, { transport: t.transport });
+    const text = await rejectsWith(updateContainer(docker, NAME, { now: () => T0, hostname: DASHBOARD_HOSTNAME }), /./);
+    assert.ok(text.startsWith(`Cannot reach Docker at ${host}: `), `message should start with the prefix: ${text}`);
+    assert.ok(text.slice(`Cannot reach Docker at ${host}: `.length).trim().length > 0, `a reason follows: ${text}`);
+    assert.ok(!t.calls.some((c) => /\/(stop|rename|start)\b|^DELETE/.test(c)), 'nothing destructive attempted');
   });
 }

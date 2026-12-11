@@ -1199,3 +1199,55 @@ test('AC-8: Docker answering 404 for the container marks the update failed with 
     await h.app.close();
   }
 });
+
+// ---------------------------------------------------------------- #50 R-3 (AC-3): no overlapping Docker runs
+
+test('AC-3 (R-3): a Docker update still in flight after the 10-minute timeout blocks new updates with 409 until it settles', async () => {
+  // The first Docker request (inspect of agh-falcon) is answered only when the test says so; later ones never.
+  const gate = deferred<DockerRes>();
+  let first = true;
+  const d = dockerTransport(() => {
+    if (!first) return never();
+    first = false;
+    return gate.promise;
+  });
+  const h = await harness(
+    [
+      { id: 'dns1', name: 'Falcon', info: docker(), updateContainer: 'agh-falcon' },
+      { id: 'dns2', name: 'Heron', info: docker(), updateContainer: 'agh-heron' },
+    ],
+    { latestRelease: CHANNEL, docker: await dockerClient(DOCKER_SOCK, d.transport) },
+  );
+  try {
+    assert.equal((await startUpdate(h, { server: 'dns1' })).status, 202);
+    await eventually(() => assert.equal(d.requests.length, 1, JSON.stringify(d.requests)));
+
+    // The 10-minute limit marks the update failed while Docker is still working on it.
+    h.clock.advance(TEN_MINUTES);
+    h.updater.observe();
+    const timedOut = await updateOf(h, 'dns1');
+    assert.equal(timedOut?.state, 'failed');
+    assert.equal(timedOut?.error, 'Timeout');
+
+    for (const server of ['dns1', 'dns2']) {
+      const res = await startUpdate(h, { server, force: true });
+      assert.equal(res.status, 409, `start for ${server} while the Docker run is in flight`);
+      assert.equal(typeof res.body.error, 'string');
+    }
+    await flush();
+    assert.equal(d.requests.length, 1, `no second Docker run: ${JSON.stringify(d.requests)}`);
+    await assertField(h, 'dns2', 'update', null);
+    assert.equal((await updateOf(h, 'dns1'))?.state, 'failed', 'the refused start does not reset the failed state');
+
+    // The first run settles (Docker finally answers); now a new update can be started.
+    gate.resolve({ status: 404, body: JSON.stringify({ message: 'No such container: agh-falcon' }) });
+    await flush();
+    const res = await startUpdate(h, { server: 'dns2' });
+    assert.equal(res.status, 202);
+    assert.equal((await updateOf(h, 'dns2'))?.state, 'running');
+    await eventually(() => assert.ok(d.requests.some((r) => r.includes('/containers/agh-heron/json')), JSON.stringify(d.requests)));
+    assertNoAdGuardOrWebhook(h);
+  } finally {
+    await h.app.close();
+  }
+});
