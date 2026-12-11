@@ -233,6 +233,78 @@ test('AC-2: with auth GET /api/auth/session without credentials reports authRequ
   }
 });
 
+/**
+ * Regression for an auth bypass via percent-encoding: the router decodes the path before matching, so an
+ * encoded spelling of /api/ping may reach the protected handler. Without credentials the answer must be the
+ * AC-2 401 or, for spellings the router does not map to the API route, the public static catch-all; never the
+ * protected route's payload.
+ */
+function assertNotReached(res: Res, label: string): void {
+  assert.ok(!/pong|posted/.test(res.body), `${label}: protected handler ran (${res.statusCode}: ${res.body})`);
+  if (res.statusCode === 401) {
+    assert.equal(res.headers['www-authenticate'], undefined, `${label}: no WWW-Authenticate header`);
+    assert.deepEqual(jsonOf(res), { error: 'Unauthorized' }, label);
+    return;
+  }
+  assert.equal(res.statusCode, 200, `${label}: expected 401 or the static route, got ${res.statusCode}: ${res.body}`);
+  assert.ok(res.body.includes('<title>spa</title>'), `${label}: expected the static route, got: ${res.body.slice(0, 200)}`);
+}
+
+test('AC-2: with auth percent-encoded spellings of a protected GET route without credentials do not reach the handler', async () => {
+  const { app } = await buildApp({ auth: AUTH });
+  try {
+    for (const url of [
+      '/%61pi/ping',
+      '/a%70i/ping',
+      '/ap%69/ping',
+      '/%61%70%69/ping',
+      '/api/%70ing',
+      '/%61pi/%70ing',
+      '/%61pi/ping?x=1',
+      '/%61pi/ping?x=%zz',
+      '/%41PI/ping',
+      '/%2561pi/ping',
+    ]) {
+      assertNotReached(await app.inject({ method: 'GET', url }), `GET ${url}`);
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+test('AC-2: with auth percent-encoded spellings of a protected POST route without credentials answer 401', async () => {
+  const { app } = await buildApp({ auth: AUTH });
+  try {
+    for (const url of ['/%61pi/ping', '/a%70i/ping', '/api/%70ing', '/%61%70%69/%70ing']) {
+      const res = await app.inject({ method: 'POST', url, headers: { 'sec-fetch-site': 'same-origin' } });
+      assert.ok(!res.body.includes('posted'), `POST ${url}: protected handler ran (${res.statusCode}: ${res.body})`);
+      assertUnauthorized(res);
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+test('AC-2: with auth malformed escapes in an API path neither reach the handler nor crash the server', async () => {
+  const { app } = await buildApp({ auth: AUTH });
+  try {
+    for (const method of ['GET', 'POST'] as const) {
+      for (const url of ['/api/%zz', '/%61pi/%zz', '/%61pi/ping%zz', '/%zzapi/ping', '/api/ping%', '/%61pi/ping%E0%A4%A']) {
+        const res = await app.inject({ method, url });
+        const label = `${method} ${url}`;
+        assert.ok(!/pong|posted/.test(res.body), `${label}: protected handler ran (${res.statusCode}: ${res.body})`);
+        assert.ok(res.statusCode < 500, `${label}: server error ${res.statusCode}: ${res.body}`);
+        assert.notEqual(res.statusCode, 200, `${label}: must not answer 200 for an API path without credentials`);
+      }
+    }
+    // The server still works afterwards.
+    assertUnauthorized(await ping(app));
+    assert.equal((await ping(app, { authorization: basic(AUTH.username, AUTH.password) })).statusCode, 200);
+  } finally {
+    await app.close();
+  }
+});
+
 // ---------------------------------------------------------------- AC-3
 
 test('AC-3: a correct sign-in answers ok with the username and sets the session cookie attributes', async () => {
