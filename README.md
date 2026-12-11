@@ -42,7 +42,7 @@ Everything is configured with environment variables. Every variable also accepts
 | `DNS{n}_PASSWORD` | no | – | text | Password; requires `DNS{n}_USERNAME` |
 | `DNS{n}_COLOR` | no | built-in palette | CSS colour | Colour in charts |
 | `DNS{n}_DNS_ADDRESS` | no | host of the URL | host or host:port | Address of the port-53 probe |
-| `DNS{n}_UPDATE_URL` | no | – | http(s) URL | Webhook that updates this server (e.g. Watchtower's HTTP API); enables the update button for Docker installs |
+| `DNS{n}_UPDATE_URL` | no | – | http(s) URL | Webhook that updates this server (e.g. Watchtower's HTTP API); enables updating Docker installs from the dashboard |
 | `DNS{n}_UPDATE_TOKEN` | no | – | text | Sent as `Authorization: Bearer <token>` to `DNS{n}_UPDATE_URL`; requires it, never logged or shown |
 | `DNS{n}_UPDATE_CONTAINER` | no | – | container name | AdGuard Home container on the Docker host reached by `DOCKER_HOST`; the dashboard recreates it with the newest image (excludes `DNS{n}_UPDATE_URL`) |
 | `DOCKER_HOST` | no | `unix:///var/run/docker.sock` | `unix:///path` or `tcp://host:port` | Docker Engine API for `DNS{n}_UPDATE_CONTAINER` (plain HTTP for `tcp://`, meant for a socket proxy) |
@@ -87,7 +87,14 @@ The dashboard can pause protection and write allow and block rules on all your D
 
 ## Updating AdGuard Home from the dashboard
 
-The "Servers & sync" page shows when a newer AdGuard Home version exists and can start the update. Updating restarts DNS on that server, so only one server is updated at a time and the dashboard asks for confirmation (and warns when no other server is online). The method is chosen per server: `DNS{n}_UPDATE_CONTAINER` selects `docker`, otherwise `DNS{n}_UPDATE_URL` selects `webhook`, otherwise `adguard` is used when AdGuard Home supports it. Setting both `DNS{n}_UPDATE_CONTAINER` and `DNS{n}_UPDATE_URL` is a startup error.
+The "Servers & sync" page offers the update once for all servers and rolls it out for you. Updating restarts DNS on a server, so the servers are updated one after the other and each one is verified before the next one is touched. A server that is waiting for its Docker image is re-checked every 30 minutes and on "Check for updates".
+
+- **When it is offered:** when at least one server can install a newer version and no server has to wait. A server is *ready* when the update can be installed now, *waiting* when a newer version exists but the Docker image is not published yet ("waiting for the Docker image"; the page then only says so and offers nothing), and *not included* when no update method is configured (the page shows the hint for it and updates the others). For the `docker` method the dashboard asks the registry through the Docker Engine API (`GET /distribution/<image>/json`, nothing is pulled) whether the image has a newer build than the one the container runs, every 6 hours and on "Check for updates". If that lookup fails, the server counts as ready and the run stops safely at "Image is already up to date".
+- **Order:** servers that are not the origin first, the origin last, so a bad release is caught on a replica while the origin still answers DNS. Before the start every server must be online and its last DNS probe must have succeeded; otherwise the dashboard refuses to start.
+- **After each server** the dashboard checks that the API answers with `running: true`, that the version changed, that protection is still enabled if it was enabled before the update and that the server answers a DNS query on port 53. The server passes after 3 successful checks in a row, 5 seconds apart. If that has not happened 3 minutes after the update was reported done, the step fails.
+- **On a failure** the run stops: the remaining servers are marked skipped and are not touched, and the page shows what failed. There is no automatic downgrade. A finished run stays visible until the next one starts. The run lives in the dashboard's memory and does not survive a restart of the dashboard.
+
+The method is chosen per server: `DNS{n}_UPDATE_CONTAINER` selects `docker`, otherwise `DNS{n}_UPDATE_URL` selects `webhook`, otherwise `adguard` is used when AdGuard Home supports it. Setting both `DNS{n}_UPDATE_CONTAINER` and `DNS{n}_UPDATE_URL` is a startup error.
 
 The official AdGuard Home image disables the built-in update check, so for such servers the dashboard reads the latest version from the release channel (`UPDATE_CHECK_URL`, every 6 hours and on "Check for updates").
 
@@ -122,7 +129,7 @@ An update pulls the image the container was created from, and if there is a newe
 - On startup the log says whether the Docker API is reachable.
 - After an update through the dashboard, the next `docker compose up -d` may recreate the container once more (Compose compares its own image label); this is harmless and keeps the volumes.
 
-**Security:** access to the Docker socket is root-equivalent on that host. Anyone who controls the dashboard can start containers with full access to the host. Use sign-in (`AUTH_USERNAME`) and keep the dashboard off the public internet. The hardened alternative is a socket proxy such as [docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy) that only exposes what is needed. The proxy must allow reading and creating, stopping, starting, renaming and removing containers, pulling and inspecting images, and connecting networks. With `tecnativa/docker-socket-proxy` that is, for example, `CONTAINERS=1`, `IMAGES=1`, `NETWORKS=1`, `POST=1` and `DELETE=1`; check that proxy's documentation for what your version needs. Then do not mount the socket into the dashboard and set `DOCKER_HOST=tcp://socket-proxy:2375`.
+**Security:** access to the Docker socket is root-equivalent on that host. Anyone who controls the dashboard can start containers with full access to the host. Use sign-in (`AUTH_USERNAME`) and keep the dashboard off the public internet. The hardened alternative is a socket proxy such as [docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy) that only exposes what is needed. The proxy must allow reading and creating, stopping, starting, renaming and removing containers, pulling and inspecting images, connecting networks, and the `distribution` endpoint, which the image check uses to ask the registry for the newest image digest. With `tecnativa/docker-socket-proxy` that is, for example, `CONTAINERS=1`, `IMAGES=1`, `NETWORKS=1`, `DISTRIBUTION=1`, `POST=1` and `DELETE=1`; check that proxy's documentation for what your version needs. Then do not mount the socket into the dashboard and set `DOCKER_HOST=tcp://socket-proxy:2375`.
 
 ### Docker on another host (`webhook`)
 
@@ -212,6 +219,7 @@ app/server/                  Node 24 + Fastify, TypeScript (runs via type stripp
   src/security.ts            Sign-in sessions, throttle, Basic Auth for API clients, cross-site protection
   src/docker.ts              Docker Engine API client, recreates a container with a newer image
   src/update.ts              starts AdGuard Home updates and follows their progress
+  src/rollout.ts             update readiness, the offer, and the verified rollout to all servers
   src/poller.ts              polls AdGuard Home, Sync and DNS (port 53)
   src/db/                    SQLite history: ingest, rollups, statistics queries
   src/routes/api.ts          REST + server-sent events + actions

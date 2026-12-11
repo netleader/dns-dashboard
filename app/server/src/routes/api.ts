@@ -5,6 +5,7 @@ import { RANGES, type RangeKey, type StatsQueries, windowFor } from '../db/queri
 import { errorMessage } from '../http.ts';
 import { type Overview, type OverviewBuilder, clientNameResolver, serverSummary } from '../overview.ts';
 import type { Poller, ServerState } from '../poller.ts';
+import type { Rollout } from '../rollout.ts';
 import { Updater } from '../update.ts';
 import { type LogEntry, filterListNames, normalizeItem } from '../querylog.ts';
 import { parseUserRules } from '../settings/rules.ts';
@@ -39,6 +40,8 @@ interface Deps {
   subscribe: (fn: (o: Overview) => void) => () => void;
   /** Starts and follows updates; defaults to a new Updater for the poller. */
   updater?: Updater;
+  /** Rolls an update out to all servers one after the other. */
+  rollout?: Rollout;
 }
 
 function rangeParam(v: unknown): RangeKey {
@@ -250,6 +253,7 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
       }),
       drift: d.overview.drift,
       sync: d.getOverview().sync,
+      rollout: d.rollout?.state ?? null,
     };
   });
 
@@ -524,10 +528,18 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
   });
 
   app.post<{ Body: { server?: unknown; force?: unknown } }>('/api/actions/update', async (req, reply) => {
+    if (d.rollout?.running) return reply.code(409).send({ error: 'A rollout is running' });
     const started = updater.start(req.body?.server, req.body?.force === true);
     if (!started.ok) return reply.code(started.status).send({ error: started.error });
     // The progress is part of the overview; push it right away.
     await d.refresh().catch(() => undefined);
+    return reply.code(202).send({ ok: true });
+  });
+
+  app.post('/api/actions/update-all', async (_req, reply) => {
+    if (!d.rollout) return reply.code(409).send({ error: 'Rollouts are not available' });
+    const started = d.rollout.start();
+    if (!started.ok) return reply.code(started.status).send({ error: started.error });
     return reply.code(202).send({ ok: true });
   });
 

@@ -11,6 +11,7 @@ import { errorMessage } from './http.ts';
 import { type Overview, OverviewBuilder } from './overview.ts';
 import { Poller } from './poller.ts';
 import { redactUrl } from './redact.ts';
+import { Rollout } from './rollout.ts';
 import { registerApi } from './routes/api.ts';
 import { Updater } from './update.ts';
 import { registerSecurity } from './security.ts';
@@ -28,11 +29,13 @@ try {
 const history = new History(config.dataDir, config.historyRawDays, config.historyHourlyDays);
 const stats = new StatsQueries(history);
 const poller = new Poller(config, history);
-const builder = new OverviewBuilder(poller, stats);
 const ingestor = new Ingestor(history, poller);
 const dockerHost = config.dockerHost ?? DEFAULT_DOCKER_HOST;
 const docker = config.servers.some((s) => s.updateContainer) ? new DockerClient(dockerHost) : undefined;
 const updater = new Updater(poller, { onChange: () => publish(), docker });
+const rollout = new Rollout(poller, updater, { onChange: () => publish() });
+const builder = new OverviewBuilder(poller, stats, rollout);
+poller.imageCheck = () => updater.checkImages();
 
 let overview: Overview = builder.build();
 const listeners = new Set<(o: Overview) => void>();
@@ -55,6 +58,7 @@ poller.on('stats', (id, s) => {
   }
 });
 poller.on('update', publish);
+poller.on('update', () => void updater.refreshImages());
 
 const app = Fastify({ logger: { level: config.logLevel } });
 
@@ -67,6 +71,7 @@ if (!config.auth) {
 await registerApi(app, {
   poller,
   updater,
+  rollout,
   overview: builder,
   stats,
   getOverview: () => overview,

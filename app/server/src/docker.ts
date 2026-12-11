@@ -233,6 +233,30 @@ function endpointConfig(network: string, ep: Json, oldId: string): Json {
 }
 
 /**
+ * Asks the registry (through the Docker Engine API, nothing is pulled) whether the image of the container `name` has a
+ * newer build: its digest is compared with the `RepoDigests` of the image the container runs.
+ */
+export async function newerImageAvailable(docker: DockerClient, name: string): Promise<boolean> {
+  let container: Json;
+  try {
+    container = await docker.json('GET', `/containers/${enc(name)}/json`);
+  } catch (err) {
+    if (err instanceof DockerApiError && err.status === 404) throw new Error(`Container "${name}" not found`);
+    throw err;
+  }
+  const reference = String(container.Config?.Image ?? '');
+  if (reference.includes('@sha256:')) throw new Error(`Container "${name}" uses the image ${reference}, pinned by digest`);
+  if (!reference || /^(sha256:)?[0-9a-f]{64}$/.test(reference)) throw new Error(`Container "${name}" was created from an image id, not a tag`);
+
+  const running = await docker.json('GET', `/images/${encRef(String(container.Image))}/json`);
+  const registry = await docker.json('GET', `/distribution/${encRef(reference)}/json`);
+  const latest = registry.Descriptor?.digest;
+  if (typeof latest !== 'string' || !latest) throw new Error(`The registry returned no digest for ${reference}`);
+  const known = ((running.RepoDigests ?? []) as string[]).map((d) => d.slice(d.indexOf('@') + 1));
+  return !known.includes(latest);
+}
+
+/**
  * Recreates the container `name` from the newest image of its reference, like `docker compose pull && docker compose up -d`
  * for that one container. The old container is kept (renamed) until the new one runs; failures roll back.
  */
