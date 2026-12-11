@@ -41,6 +41,14 @@ export interface ServerState {
   version?: AgVersionInfo;
   /** Progress of an update started from the dashboard; kept in memory until the next update starts. */
   update?: UpdateState;
+  /** Result of the last image lookup (docker method): `newer` is false while the registry has no newer image. */
+  image?: ImageCheck;
+}
+
+export interface ImageCheck {
+  newer: boolean;
+  /** The lookup failed; `newer` is then true so a failing check never blocks the update. */
+  error?: string;
 }
 
 export interface UpdateState {
@@ -87,6 +95,8 @@ export class Poller extends EventEmitter<{ update: []; stats: [serverId: string,
   /** Latest version of the release channel (undefined while unknown or unreachable). */
   latestRelease?: string;
   private readonly meta?: MetaStore;
+  /** Looks up the registry image of servers with an available update; runs with the version poll. Set by index.ts. */
+  imageCheck?: () => Promise<void>;
 
   constructor(config: AppConfig, meta?: MetaStore) {
     super();
@@ -242,7 +252,8 @@ export class Poller extends EventEmitter<{ update: []; stats: [serverId: string,
 
   private async pollVersions() {
     const [results, release] = await Promise.all([Promise.all(this.servers.map((s) => this.pollVersion(s))), this.pollRelease()]);
-    if (results.some(Boolean) || release) this.emit('update');
+    await this.imageCheck?.();
+    if (results.some(Boolean) || release || this.imageCheck) this.emit('update');
   }
 
   /** Fetches the release channel; keeps the last known version when that fails. */

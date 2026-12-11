@@ -12,6 +12,9 @@ import type { ClientsSettings } from '../../../server/src/settings/clients.ts';
 export type { AgClient, AgSchedule, AgWeekday, Alert, BlockedService, ClientsSettings, DriftArea, DriftReport, GeneralPatch, GeneralSettings, LogEntry, Overview };
 export type StatsBundle = ReturnType<StatsQueries['bundle']> & { range: RangeKey };
 export type ServerSummary = Overview['servers'][number];
+export type RolloutState = NonNullable<Overview['rollout']>;
+export type RolloutStep = RolloutState['steps'][number];
+export type RolloutOffer = NonNullable<Overview['rolloutOffer']>;
 export type TopEntry = StatsBundle['topDomains'][number];
 export type KeyCount = StatsBundle['reasons'][number];
 
@@ -60,6 +63,7 @@ export interface ServersResponse {
   servers: ServerDetail[];
   drift: DriftReport;
   sync: Overview['sync'];
+  rollout: Overview['rollout'];
 }
 
 export interface ClientRow {

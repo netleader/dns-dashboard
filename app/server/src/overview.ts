@@ -4,6 +4,7 @@ import type { StatsQueries } from './db/queries.ts';
 import { HOUR_MS } from './db/history.ts';
 import { type DriftReport, computeDrift } from './drift.ts';
 import type { Poller, ServerState } from './poller.ts';
+import { type Rollout, readinessOf, rolloutOffer } from './rollout.ts';
 import { updateMethod } from './update.ts';
 
 /** Maps client IPs / ClientIDs to friendly names from both servers and the history. */
@@ -24,6 +25,7 @@ export function protectionState(s: ServerState, now = Date.now()) {
 
 export function serverSummary(s: ServerState, originId: string, now = Date.now(), latestRelease?: string) {
   const c = s.stats ? counters([s.stats]) : null;
+  const ready = readinessOf(s, latestRelease);
   return {
     id: s.cfg.id,
     name: s.cfg.name,
@@ -39,6 +41,8 @@ export function serverSummary(s: ServerState, originId: string, now = Date.now()
     updateAvailable: updateAvailable(s, latestRelease),
     updateMethod: updateMethod(s),
     update: s.update ?? null,
+    readiness: ready.readiness,
+    imageCheckError: ready.imageCheckError ?? null,
     protection: protectionState(s, now),
     dns: s.dns ?? null,
     stats: c,
@@ -50,10 +54,12 @@ export class OverviewBuilder {
   alerts: Alert[] = [];
   private readonly poller: Poller;
   private readonly stats?: StatsQueries;
+  private readonly rollout?: Rollout;
 
-  constructor(poller: Poller, stats?: StatsQueries) {
+  constructor(poller: Poller, stats?: StatsQueries, rollout?: Rollout) {
     this.poller = poller;
     this.stats = stats;
+    this.rollout = rollout;
   }
 
   build(now = Date.now()) {
@@ -73,10 +79,13 @@ export class OverviewBuilder {
 
     const topClients = mergeTop(withStats.map((s) => ({ id: s.id, list: s.stats.top_clients })), 10);
     const sync = poller.sync;
+    const servers = poller.servers.map((s) => serverSummary(s, originId, now, poller.latestRelease));
     return {
       updatedAt: now,
       originId,
-      servers: poller.servers.map((s) => serverSummary(s, originId, now, poller.latestRelease)),
+      servers,
+      rolloutOffer: rolloutOffer(servers),
+      rollout: this.rollout?.state ?? null,
       combined: {
         ...counters(withStats.map((s) => s.stats)),
         activeClients: Math.max(recentClients, topClients.length),
