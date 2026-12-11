@@ -552,3 +552,84 @@ for (const value of ['not-a-url', 'ftp://static.example.com/version.json']) {
     assertConfigError({ ...MINIMAL, UPDATE_CHECK_URL: value }, ['UPDATE_CHECK_URL']);
   });
 }
+
+// ---------------------------------------------------------------- #50 AC-1 (Docker update method)
+// Interface: ServerConfig.updateContainer?: string (key absent when unset, so the deepEqual in the first AC-1 test above
+// stays valid), AppConfig.dockerHost: string (always set; default unix:///var/run/docker.sock, returned unchanged).
+// Valid DOCKER_HOST values: `unix://<absolute path>` and `tcp://<host>:<port>` (port 1-65535); anything else is a
+// startup error naming DOCKER_HOST. DNS{n}_UPDATE_CONTAINER together with DNS{n}_UPDATE_URL is a startup error naming
+// both variables.
+
+const DEFAULT_DOCKER_HOST = 'unix:///var/run/docker.sock';
+
+test('AC-1: DNS2_UPDATE_CONTAINER sets updateContainer of that server only; the key is absent when unset', () => {
+  const cfg = load({ ...TWO_SERVERS, DNS2_UPDATE_CONTAINER: 'adguardhome' });
+  assert.equal(cfg.servers[1].updateContainer, 'adguardhome');
+  assert.equal('updateContainer' in cfg.servers[0], false, 'dns1 must not have an updateContainer key');
+
+  const other = load({ ...TWO_SERVERS, DNS1_UPDATE_CONTAINER: 'agh-primary' });
+  assert.equal(other.servers[0].updateContainer, 'agh-primary');
+  assert.equal('updateContainer' in other.servers[1], false, 'dns2 must not have an updateContainer key');
+
+  const none = load(TWO_SERVERS);
+  for (const s of none.servers) assert.equal('updateContainer' in s, false, `${s.id} must not have an updateContainer key`);
+});
+
+test('AC-1: DNS1_UPDATE_CONTAINER_FILE is read and trimmed like every other variable', () => {
+  const cfg = load({ ...MINIMAL, DNS1_UPDATE_CONTAINER_FILE: tempFile('adguard-home\n') });
+  assert.equal(cfg.servers[0].updateContainer, 'adguard-home');
+});
+
+test('AC-1: DOCKER_HOST unset or empty means unix:///var/run/docker.sock', () => {
+  assert.equal(load(MINIMAL).dockerHost, DEFAULT_DOCKER_HOST);
+  assert.equal(load({ ...MINIMAL, DOCKER_HOST: '' }).dockerHost, DEFAULT_DOCKER_HOST);
+  assert.equal(load({ ...MINIMAL, DNS1_UPDATE_CONTAINER: 'adguardhome' }).dockerHost, DEFAULT_DOCKER_HOST);
+});
+
+for (const value of ['unix:///run/docker.sock', 'unix:///var/run/docker.sock', 'tcp://docker-socket-proxy:2375', 'tcp://192.168.1.10:2375']) {
+  test(`AC-1: DOCKER_HOST=${value} is accepted as AppConfig.dockerHost`, () => {
+    assert.equal(load({ ...MINIMAL, DNS1_UPDATE_CONTAINER: 'adguardhome', DOCKER_HOST: value }).dockerHost, value);
+  });
+}
+
+for (const value of [
+  'unix://',
+  'unix://var/run/docker.sock',
+  '/var/run/docker.sock',
+  'http://localhost:2375',
+  'https://docker.example.com:2376',
+  'tcp://socket-proxy',
+  'tcp://:2375',
+  'tcp://socket-proxy:http',
+  'ssh://admin@docker-host',
+  'npipe:////./pipe/docker_engine',
+]) {
+  test(`AC-1: DOCKER_HOST=${value} is a startup error naming DOCKER_HOST`, () => {
+    assertConfigError({ ...MINIMAL, DNS1_UPDATE_CONTAINER: 'adguardhome', DOCKER_HOST: value }, ['DOCKER_HOST']);
+  });
+}
+
+test('AC-1: DNS1_UPDATE_CONTAINER together with DNS1_UPDATE_URL is a startup error naming both variables', () => {
+  // Control: each one alone loads.
+  assert.equal(load({ ...MINIMAL, DNS1_UPDATE_CONTAINER: 'adguardhome' }).servers[0].updateContainer, 'adguardhome');
+  assert.equal(load({ ...MINIMAL, DNS1_UPDATE_URL: UPDATE_HOOK }).servers[0].updateUrl, UPDATE_HOOK);
+  assertConfigError(
+    { ...MINIMAL, DNS1_UPDATE_CONTAINER: 'adguardhome', DNS1_UPDATE_URL: UPDATE_HOOK, DNS1_UPDATE_TOKEN: UPDATE_TOKEN },
+    ['DNS1_UPDATE_CONTAINER', 'DNS1_UPDATE_URL'],
+    [UPDATE_TOKEN],
+  );
+});
+
+test('AC-1: the conflict is per server: DNS2 with both is an error, a container on dns1 and a URL on dns2 is fine', () => {
+  const mixed = load({ ...TWO_SERVERS, DNS1_UPDATE_CONTAINER: 'adguardhome', DNS2_UPDATE_URL: UPDATE_HOOK });
+  assert.equal(mixed.servers[0].updateContainer, 'adguardhome');
+  assert.equal(mixed.servers[0].updateUrl, undefined);
+  assert.equal(mixed.servers[1].updateUrl, UPDATE_HOOK);
+  assert.equal('updateContainer' in mixed.servers[1], false);
+
+  const message = assertConfigError(
+    { ...TWO_SERVERS, DNS2_UPDATE_CONTAINER: 'adguardhome', DNS2_UPDATE_URL: UPDATE_HOOK },
+    ['DNS2_UPDATE_CONTAINER', 'DNS2_UPDATE_URL'],
+  );
+  assert.ok(!message.includes('DNS1_UPDATE'), `the error belongs to dns2 only: ${message}`);
+});

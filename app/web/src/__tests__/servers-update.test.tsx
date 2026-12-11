@@ -20,10 +20,15 @@ import { ServersPage } from '../pages/Servers';
 //   - `update.state === 'running'`: the card shows "Updating …" and every "Update to …" button of every server is disabled.
 //   - `update.state === 'done'`: the card shows "Updated to <update.to>".
 //   - `update.state === 'failed'`: the card shows "Update failed: <update.error>"; the update button is enabled again.
-//   - `updateAvailable` set but `updateMethod: null`: no update button; the card shows the hint
-//     "Docker install: set DNS<n>_UPDATE_URL to update from the dashboard." where DNS<n> is the server id in upper case
-//     (dns2 -> DNS2_UPDATE_URL). The test checks the variable name and "Docker".
+//   - `updateAvailable` set but `updateMethod: null`: no update button; the card shows the hint (changed by #50)
+//     "Docker install: set DNS<n>_UPDATE_CONTAINER (AdGuard Home on the same Docker host) or DNS<n>_UPDATE_URL
+//     (webhook) to update from the dashboard." where DNS<n> is the server id in upper case
+//     (dns2 -> DNS2_UPDATE_CONTAINER, DNS2_UPDATE_URL). The tests check both variable names, "Docker" and
+//     "same Docker host" (case-insensitive). German (i18n de) names the same two variables.
 //   - A page action button "Check for updates" sends `POST api/actions/update-check`.
+//
+// Ticket #50 (AC-10): `updateMethod` can also be 'docker'; such a server gets the same "Update to <version>" button and
+// confirm dialog as 'adguard' and 'webhook' servers, and `update.method` can be 'docker'.
 
 const CURRENT = 'v0.107.59';
 
@@ -295,4 +300,52 @@ test('AC-11: "Check for updates" sends POST api/actions/update-check', async () 
   fireEvent.click(screen.getByRole('button', { name: 'Check for updates' }));
   await waitFor(() => expect(checkPosts()).toHaveLength(1));
   expect(updatePosts()).toHaveLength(0);
+});
+
+// ---------------------------------------------------------------- #50 AC-10
+
+test('AC-10: a docker server gets the update button and dialog; a server without method shows a hint naming DNS2_UPDATE_CONTAINER and DNS2_UPDATE_URL', async () => {
+  await renderPage([
+    server('dns1', 'Falcon', { updateAvailable: 'v0.107.61', updateMethod: 'docker' }),
+    server('dns2', 'Heron', { updateAvailable: 'v0.107.61', updateMethod: null }),
+  ]);
+
+  // Without a method: no button, the hint names both variables of this server and the same-Docker-host case.
+  const heron = card('Heron');
+  expect(within(heron).queryAllByRole('button', { name: /^Update to / })).toHaveLength(0);
+  expect(heron.textContent).toContain('DNS2_UPDATE_CONTAINER');
+  expect(heron.textContent).toContain('DNS2_UPDATE_URL');
+  expect(heron.textContent).toMatch(/same docker host/i);
+  expect(heron.textContent).not.toContain('DNS1_UPDATE');
+
+  // The docker server: no hint, the button opens the usual dialog and confirming posts its id.
+  const falcon = card('Falcon');
+  expect(falcon.textContent).not.toMatch(/UPDATE_(CONTAINER|URL)/);
+  fireEvent.click(within(falcon).getByRole('button', { name: 'Update to v0.107.61' }));
+  const dialog = await screen.findByRole('dialog');
+  expect(dialog.textContent).toContain('Falcon');
+  expect(dialog.textContent).toMatch(/briefly unavailable/i);
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Update now' }));
+  await waitFor(() => expect(updatePosts()).toHaveLength(1));
+  expect(updatePosts()[0].body?.server).toBe('dns1');
+  expect(updatePosts()[0].body?.force ?? false).toBe(false);
+});
+
+test('AC-10: the hint names the variables of the server it belongs to (dns1 -> DNS1_UPDATE_CONTAINER, DNS1_UPDATE_URL)', async () => {
+  await renderPage([
+    server('dns1', 'Falcon', { updateAvailable: 'v0.107.61', updateMethod: null }),
+    server('dns2', 'Heron', {
+      updateAvailable: 'v0.107.61',
+      updateMethod: 'docker',
+      update: { state: 'running', method: 'docker', from: CURRENT, to: 'v0.107.61', startedAt: 1_700_000_000_000 },
+    }),
+  ]);
+
+  const falcon = card('Falcon');
+  expect(falcon.textContent).toContain('DNS1_UPDATE_CONTAINER');
+  expect(falcon.textContent).toContain('DNS1_UPDATE_URL');
+  expect(falcon.textContent).not.toContain('DNS2_UPDATE');
+  // A running docker update is shown like any other method.
+  expect(card('Heron').textContent).toMatch(/Updating\s*(…|\.\.\.)/);
+  expect(card('Heron').textContent).not.toMatch(/UPDATE_(CONTAINER|URL)/);
 });
