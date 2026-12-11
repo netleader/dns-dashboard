@@ -674,7 +674,12 @@ test('AC-5: Config values equal to the old image defaults are dropped, user-set 
   assert.ok(body, 'create was called with a body');
 
   assert.deepEqual(body.Env, ['TZ=Europe/Berlin'], 'only the user-set env entry; PATH comes from the new image');
-  assert.deepEqual(body.Labels, USER_LABELS, 'Compose and user labels kept, image labels (e.g. the old version) dropped');
+  assert.deepEqual(
+    body.Labels,
+    // R-9: the com.docker.compose.image label held the old image id, so it now holds the new one.
+    { ...USER_LABELS, 'com.docker.compose.image': NEW_IMAGE_ID },
+    'Compose and user labels kept, image labels (e.g. the old version) dropped',
+  );
   for (const key of ['Cmd', 'Entrypoint', 'ExposedPorts', 'Volumes', 'WorkingDir', 'User']) {
     assert.equal(body[key], undefined, `${key} equals the old image default and must be absent`);
   }
@@ -1025,3 +1030,171 @@ for (const [code, host, message] of [
     assert.ok(!t.calls.some((c) => /\/(stop|rename|start)\b|^DELETE/.test(c)), 'nothing destructive attempted');
   });
 }
+
+// ================================================================ probe decisions R-8 to R-10 (comment on #50)
+
+// ---------------------------------------------------------------- R-8 (AC-5): anonymous volumes in HostConfig.Mounts
+
+const COMPOSE_ANON_VOLUME = `5e8a1c${'7b'.repeat(29)}`;
+
+/** Inspect data of a Compose-created container (Compose v5.8, Docker 29.10): an anonymous volume declared in HostConfig.Mounts. */
+function composeAnonInspect(): Json {
+  const container: Json = containerInspect();
+  container.HostConfig.Binds = ['proj_data:/named:rw'];
+  container.HostConfig.Mounts = [{ Type: 'volume', Target: '/anon', VolumeOptions: {} }];
+  container.Mounts = [
+    {
+      Type: 'volume',
+      Name: COMPOSE_ANON_VOLUME,
+      Source: `/var/lib/docker/volumes/${COMPOSE_ANON_VOLUME}/_data`,
+      Destination: '/anon',
+      Driver: 'local',
+      Mode: 'z',
+      RW: true,
+      Propagation: '',
+    },
+    {
+      Type: 'volume',
+      Name: 'proj_data',
+      Source: '/var/lib/docker/volumes/proj_data/_data',
+      Destination: '/named',
+      Driver: 'local',
+      Mode: 'rw',
+      RW: true,
+      Propagation: '',
+    },
+  ];
+  return container;
+}
+
+test('AC-5 (R-8): a HostConfig.Mounts volume entry without Source (Compose anonymous volume) gets the old volume name as Source', async () => {
+  const fake = fakeDocker({ container: composeAnonInspect() });
+  await run(fake);
+  const hc = fake.createCall()?.body?.HostConfig as Json;
+  assert.ok(hc, 'create was called with a HostConfig');
+
+  const mounts = (hc.Mounts ?? []) as Json[];
+  const anon = mounts.filter((m) => m.Target === '/anon');
+  assert.equal(anon.length, 1, `exactly one mount entry for /anon, got ${JSON.stringify(mounts)}`);
+  assert.equal(anon[0].Type, 'volume');
+  assert.equal(anon[0].Target, '/anon');
+  assert.equal(anon[0].Source, COMPOSE_ANON_VOLUME, 'the old anonymous volume is re-attached by name (no fresh, empty volume)');
+  assert.deepEqual(anon[0].VolumeOptions, {}, 'the rest of the entry is kept');
+
+  assert.deepEqual(hc.Binds, ['proj_data:/named:rw'], 'Binds unchanged');
+  assert.ok(!mounts.some((m) => m.Target === '/named'), `/named (already in Binds) is not added to Mounts: ${JSON.stringify(mounts)}`);
+  assert.deepEqual(mounts, [{ Type: 'volume', Target: '/anon', VolumeOptions: {}, Source: COMPOSE_ANON_VOLUME }]);
+});
+
+test('AC-5 (R-8): HostConfig.Mounts volume entries with a Source and bind entries stay unchanged next to a completed anonymous one', async () => {
+  const container = composeAnonInspect();
+  const named = { Type: 'volume', Source: 'proj_cache', Target: '/cache', ReadOnly: true, VolumeOptions: { NoCopy: true } };
+  const bind = { Type: 'bind', Source: '/srv/proj/conf', Target: '/conf', ReadOnly: true, BindOptions: { Propagation: 'rprivate' } };
+  container.HostConfig.Mounts.push(structuredClone(named), structuredClone(bind));
+  container.Mounts.push(
+    {
+      Type: 'volume',
+      Name: 'proj_cache',
+      Source: '/var/lib/docker/volumes/proj_cache/_data',
+      Destination: '/cache',
+      Driver: 'local',
+      Mode: 'z',
+      RW: false,
+      Propagation: '',
+    },
+    { Type: 'bind', Source: '/srv/proj/conf', Destination: '/conf', Mode: '', RW: false, Propagation: 'rprivate' },
+  );
+  const fake = fakeDocker({ container });
+  await run(fake);
+  const hc = fake.createCall()?.body?.HostConfig as Json;
+  assert.ok(hc, 'create was called with a HostConfig');
+
+  const mounts = (hc.Mounts ?? []) as Json[];
+  assert.deepEqual(mounts.filter((m) => m.Target === '/cache'), [named], 'the named volume entry is unchanged and not duplicated');
+  assert.deepEqual(mounts.filter((m) => m.Target === '/conf'), [bind], 'the bind entry is unchanged and not duplicated');
+  assert.deepEqual(
+    mounts.filter((m) => m.Target === '/anon'),
+    [{ Type: 'volume', Target: '/anon', VolumeOptions: {}, Source: COMPOSE_ANON_VOLUME }],
+  );
+  assert.equal(mounts.length, 3, `no further mounts: ${JSON.stringify(mounts)}`);
+  assert.deepEqual(hc.Binds, ['proj_data:/named:rw'], 'Binds unchanged');
+});
+
+// ---------------------------------------------------------------- R-9 (AC-5): com.docker.compose.image label
+
+const COMPOSE_LABELS_WITHOUT_IMAGE = Object.fromEntries(
+  Object.entries(COMPOSE_LABELS).filter(([k]) => k !== 'com.docker.compose.image'),
+);
+
+/** The com.docker.compose.* labels of a label map, without com.docker.compose.image. */
+function otherComposeLabels(labels: Json | undefined): Json {
+  return Object.fromEntries(
+    Object.entries(labels ?? {}).filter(([k]) => k.startsWith('com.docker.compose.') && k !== 'com.docker.compose.image'),
+  );
+}
+
+test('AC-5 (R-9): a com.docker.compose.image label equal to the old image id becomes the new image id', async () => {
+  const fake = fakeDocker();
+  await run(fake);
+  const labels = fake.createCall()?.body?.Labels as Json;
+  assert.ok(labels, 'create was called with labels');
+  assert.equal(labels['com.docker.compose.image'], NEW_IMAGE_ID);
+  assert.deepEqual(otherComposeLabels(labels), COMPOSE_LABELS_WITHOUT_IMAGE, 'the other Compose labels are unchanged');
+  assert.equal(labels['com.example.role'], 'dns-primary');
+});
+
+test('AC-5 (R-9): a com.docker.compose.image label holding another digest (containerd image store) is kept unchanged', async () => {
+  const manifestDigest = `sha256:${'c3'.repeat(32)}`;
+  const fake = fakeDocker({
+    container: containerInspect({
+      config: { Labels: { ...imageLabels('v0.107.59'), ...USER_LABELS, 'com.docker.compose.image': manifestDigest } },
+    }),
+  });
+  await run(fake);
+  const labels = fake.createCall()?.body?.Labels as Json;
+  assert.ok(labels, 'create was called with labels');
+  assert.equal(labels['com.docker.compose.image'], manifestDigest);
+  assert.deepEqual(otherComposeLabels(labels), COMPOSE_LABELS_WITHOUT_IMAGE, 'the other Compose labels are unchanged');
+});
+
+test('AC-5 (R-9): a container without a com.docker.compose.image label gets none', async () => {
+  const fake = fakeDocker({
+    container: containerInspect({
+      config: { Labels: { ...imageLabels('v0.107.59'), ...COMPOSE_LABELS_WITHOUT_IMAGE, 'com.example.role': 'dns-primary' } },
+    }),
+  });
+  await run(fake);
+  const labels = fake.createCall()?.body?.Labels as Json;
+  assert.ok(labels, 'create was called with labels');
+  assert.ok(!('com.docker.compose.image' in labels), `no com.docker.compose.image label expected: ${JSON.stringify(labels)}`);
+  assert.deepEqual(otherComposeLabels(labels), COMPOSE_LABELS_WITHOUT_IMAGE, 'the other Compose labels are unchanged');
+});
+
+// ---------------------------------------------------------------- R-10 (AC-7): message after the rollback
+
+for (const [label, fakeOpts, needle] of [
+  ['starting the new container fails', { startFails: { status: 500, message: START_ERROR } }, START_ERROR],
+  ['creating the new container fails', { createFails: { status: 400, message: CREATE_ERROR } }, CREATE_ERROR],
+] as Array<[string, FakeOptions, string]>) {
+  test(`AC-7 (R-10): when ${label} and the rollback succeeds, the error names Docker's error and says the previous container is running again`, async () => {
+    const fake = fakeDocker(fakeOpts);
+    const text = await rejectsWith(run(fake), needle);
+    assert.match(text, /running again/i, `the message says the previous container runs again: ${text}`);
+
+    const c = fake.find(NAME);
+    assert.equal(c?.Id, OLD_ID);
+    assert.equal(c?.State.Running, true, 'the old container really runs again');
+  });
+}
+
+test('AC-7 (R-10): when starting the old container fails during the rollback, the error does not claim it is running again', async () => {
+  const oldStartError = 'error while mounting volume: failed to mount local volume: no such file or directory';
+  const fake = fakeDocker({
+    startFails: { status: 500, message: START_ERROR },
+    fail: { 'start:old': { status: 500, message: oldStartError } },
+  });
+  const text = await rejectsWith(run(fake), START_ERROR);
+  assert.ok(text.includes(oldStartError), `the failed start of the old container is reported: ${text}`);
+  assert.doesNotMatch(text, /running again/i, `the message must not claim the old container runs again: ${text}`);
+  assert.equal(fake.find(NAME)?.State.Running, false, 'the old container is indeed not running');
+});
