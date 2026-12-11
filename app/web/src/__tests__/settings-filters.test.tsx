@@ -65,6 +65,8 @@ function fakeBackend() {
 
   const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+    // Ticket #46: the app asks GET api/auth/session first; "no auth configured" lets the dashboard render.
+    if (/(^|\/)api\/auth\/session(\?|$)/.test(url)) return reply(200, { authRequired: false, authenticated: false, username: null });
     if (!/(^|\/)api\/settings\/filters(\?|$)/.test(url)) return new Promise<Response>(() => undefined);
     const method = (init?.method ?? 'GET').toUpperCase();
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
@@ -116,6 +118,7 @@ const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 async function openTab() {
   window.location.hash = '#/settings?tab=filters';
   render(<App />);
+  await screen.findByRole('navigation'); // dashboard rendered once the session check answered
   const main = within(screen.getByRole('main'));
   const tab = main.getByRole('tab', { name: 'Filter lists' });
   expect(tab.getAttribute('aria-selected')).toBe('true');

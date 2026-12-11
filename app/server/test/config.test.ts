@@ -447,3 +447,29 @@ test('AC-13: LOG_LEVEL outside the allowed set throws an Error naming LOG_LEVEL'
   assertConfigError({ ...MINIMAL, LOG_LEVEL: 'verbose' }, ['LOG_LEVEL']);
   assertConfigError({ ...MINIMAL, LOG_LEVEL: 'warning' }, ['LOG_LEVEL']);
 });
+
+// ---------------------------------------------------------------- #46 AC-10 (SESSION_DAYS)
+
+const sessionDaysOf = (env: Env) => numberOf(load(env), 'sessionDays');
+
+test('AC-10: SESSION_DAYS unset or empty means the default 30', () => {
+  assert.equal(sessionDaysOf(MINIMAL), 30);
+  assert.equal(sessionDaysOf({ ...MINIMAL, SESSION_DAYS: '' }), 30);
+});
+
+test('AC-10: SESSION_DAYS accepts 1, 365 and values in between as AppConfig.sessionDays', () => {
+  for (const value of [1, 7, 90, 365]) {
+    assert.equal(sessionDaysOf({ ...MINIMAL, SESSION_DAYS: String(value) }), value);
+  }
+});
+
+test('AC-10: SESSION_DAYS_FILE is read like the other numeric options', () => {
+  assert.equal(sessionDaysOf({ ...MINIMAL, SESSION_DAYS_FILE: tempFile('14\n') }), 14);
+});
+
+for (const value of ['abc', '1.5', 'Infinity', '0', '-3', '366']) {
+  test(`AC-10: SESSION_DAYS=${value} is a startup error naming SESSION_DAYS, the value and the range 1-365`, () => {
+    const message = assertConfigError({ ...MINIMAL, SESSION_DAYS: value }, ['SESSION_DAYS', value]);
+    assertNamesRange(message, 1, 365);
+  });
+}

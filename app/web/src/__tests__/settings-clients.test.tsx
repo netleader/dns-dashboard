@@ -32,6 +32,10 @@ class FakeEventSource {
 
 type Client = Record<string, unknown> & { name: string; ids: string[]; tags: string[] };
 
+// Ticket #46: the app asks GET api/auth/session first; "no auth configured" lets the dashboard render.
+const NO_AUTH = { authRequired: false, authenticated: false, username: null };
+const isSession = (url: string) => /(^|\/)api\/auth\/session(\?|$)/.test(url);
+
 const SAFE_SEARCH = { enabled: true, bing: true, duckduckgo: true, ecosia: true, google: true, pixabay: false, yandex: true, youtube: false };
 
 function officePc(): Client {
@@ -100,6 +104,7 @@ function fakeBackend() {
   const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
     const method = (init?.method ?? 'GET').toUpperCase();
+    if (isSession(url)) return reply(200, NO_AUTH);
     if (/(^|\/)api\/settings\/blocked-services(\?|$)/.test(url) && method === 'GET') return reply(200, CATALOGUE);
     const m = CLIENTS_URL.exec(url);
     if (!m) return new Promise<Response>(() => undefined);
@@ -152,6 +157,7 @@ afterEach(() => {
 async function openTab() {
   window.location.hash = '#/settings?tab=clients';
   render(<App />);
+  await screen.findByRole('navigation'); // dashboard rendered once the session check answered
   const main = within(screen.getByRole('main'));
   const tab = main.getByRole('tab', { name: 'Clients' });
   expect(tab.getAttribute('aria-selected')).toBe('true');

@@ -73,6 +73,8 @@ function installFetch(testResult: Record<string, string>) {
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
     calls.push({ url, method, body });
     const path = url.replace(/^https?:\/\/[^/]+/, '').replace(/^\.?\//, '').split('?')[0];
+    // Ticket #46: the app asks GET api/auth/session first; "no auth configured" lets the dashboard render.
+    if (path === 'api/auth/session') return Promise.resolve(json({ authRequired: false, authenticated: false, username: null }));
     if (path === 'api/settings/dns' && method === 'GET') return Promise.resolve(json(CURRENT));
     if (path === 'api/settings/dns/test-upstreams' && method === 'POST') return Promise.resolve(json(testResult));
     if (path === 'api/settings/dns' && method === 'PUT') {
@@ -101,6 +103,7 @@ afterEach(() => {
 async function openDnsTab() {
   window.location.hash = '#/settings?tab=dns';
   render(<App />);
+  await screen.findByRole('navigation'); // dashboard rendered once the session check answered
   const main = within(screen.getByRole('main'));
   const tab = main.getByRole('tab', { name: 'DNS' });
   expect(tab.getAttribute('aria-selected')).toBe('true');

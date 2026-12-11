@@ -43,6 +43,10 @@ interface Sent {
 
 let puts: Sent[] = [];
 
+// Ticket #46: the app asks GET api/auth/session first; "no auth configured" lets the dashboard render.
+const NO_AUTH = { authRequired: false, authenticated: false, username: null };
+const isSession = (url: string) => /(^|\/)api\/auth\/session(\?|$)/.test(url);
+
 function urlOf(input: RequestInfo | URL): string {
   if (typeof input === 'string') return input;
   if (input instanceof URL) return input.href;
@@ -57,6 +61,11 @@ beforeEach(() => {
     vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = urlOf(input);
       const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+      if (isSession(url)) {
+        return Promise.resolve(
+          new Response(JSON.stringify(NO_AUTH), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+        );
+      }
       if (url.includes('api/settings/blocked-services')) {
         if (method === 'GET') {
           return Promise.resolve(
@@ -89,6 +98,7 @@ afterEach(() => {
 async function openBlockedServices() {
   window.location.hash = '#settings';
   render(<App />);
+  await screen.findByRole('navigation'); // dashboard rendered once the session check answered
   const tablist = within(screen.getByRole('main')).getByRole('tablist');
   fireEvent.click(within(tablist).getByRole('tab', { name: 'Blocked services' }));
   await screen.findByRole('checkbox', { name: 'TikTok' });

@@ -37,6 +37,10 @@ function json(body: unknown, status = 200) {
 
 const ACCESS_RE = /(^|\/)api\/settings\/access(\?|$)/;
 
+// Ticket #46: the app asks GET api/auth/session first; "no auth configured" lets the dashboard render.
+const NO_AUTH = { authRequired: false, authenticated: false, username: null };
+const isSession = (url: string) => /(^|\/)api\/auth\/session(\?|$)/.test(url);
+
 beforeEach(() => {
   calls = [];
   vi.stubGlobal('EventSource', FakeEventSource);
@@ -48,6 +52,7 @@ beforeEach(() => {
       const rawBody = init?.body ?? undefined;
       const body = typeof rawBody === 'string' ? JSON.parse(rawBody) : rawBody;
       calls.push({ url, method, body });
+      if (isSession(url)) return json(NO_AUTH);
       if (ACCESS_RE.test(url) && method === 'GET') return json(INITIAL);
       if (ACCESS_RE.test(url) && method === 'PUT') {
         return json({ results: [{ server: 'dns1', name: 'DNS1', ok: true }], synced: true, syncError: null });
@@ -70,6 +75,7 @@ const puts = () => calls.filter((c) => ACCESS_RE.test(c.url) && c.method === 'PU
 async function openAccessTab() {
   window.location.hash = '#settings';
   render(<App />);
+  await screen.findByRole('navigation'); // dashboard rendered once the session check answered
   const main = within(screen.getByRole('main'));
   fireEvent.click(main.getByRole('tab', { name: 'Access' }));
   const panel = await screen.findByRole('tabpanel');

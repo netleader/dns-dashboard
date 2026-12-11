@@ -32,11 +32,14 @@ export interface AppConfig {
   dnsProbeInterval: number;
   dataDir: string;
   port: number;
-  /** Optional built-in Basic Auth for the whole dashboard. */
+  /** Optional built-in sign-in (session cookie; Basic Auth stays accepted for API clients). */
   auth?: { username: string; password: string };
+  /** Lifetime of a sign-in session in days; loadConfig always sets it, DEFAULT_SESSION_DAYS applies if absent. */
+  sessionDays?: number;
   logLevel: string;
 }
 
+export const DEFAULT_SESSION_DAYS = 30;
 const DEFAULT_COLORS = ['#199e70', '#9085e9', '#e66767', '#c98500'];
 const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'];
 
@@ -163,6 +166,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const dnsProbeInterval = int('DNS_PROBE_INTERVAL', 60, 10, 3600);
   const port = int('PORT', 8099, 1, 65535);
 
+  const sessionDays = int('SESSION_DAYS', DEFAULT_SESSION_DAYS, 1, 365);
+
   const authCreds = credentials('AUTH_USERNAME', 'AUTH_PASSWORD');
   const auth =
     authCreds.username !== undefined && authCreds.password !== undefined
@@ -194,6 +199,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     dataDir,
     port,
     auth,
+    sessionDays,
     logLevel,
   };
 }

@@ -1,4 +1,4 @@
-import { ChevronDown, Pause, Play, RefreshCw, ShieldCheck, ShieldOff, ShieldAlert } from 'lucide-react';
+import { ChevronDown, LogOut, Pause, Play, RefreshCw, ShieldCheck, ShieldOff, ShieldAlert } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { type Overview, type ServerSummary, postJson } from '../lib/api';
 import { fmtAgo, fmtDuration, fmtMs } from '../lib/format';
@@ -33,6 +33,32 @@ export function ServerPill({ s }: { s: ServerSummary }) {
       <span className="tnum text-xs whitespace-nowrap text-ink-3">{s.online ? (s.dns?.ok ? fmtMs(s.dns.ms) : t('header.dnsFail')) : t('common.offline')}</span>
       {s.isOrigin && <span className="rounded-md bg-white/[0.07] px-1.5 py-px text-[10px] font-semibold tracking-wide text-ink-2 uppercase">{t('header.origin')}</span>}
     </div>
+  );
+}
+
+/** Ends the session on the server, then lets the app show the sign-in page. */
+export function SignOutButton({ onSignedOut }: { onSignedOut: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const toast = useToast();
+  const signOut = async () => {
+    setBusy(true);
+    try {
+      await postJson('api/auth/logout');
+      onSignedOut();
+    } catch (err) {
+      toast('critical', t('signout.failed', { e: err instanceof Error ? err.message : String(err) }));
+      setBusy(false);
+    }
+  };
+  return (
+    <button
+      onClick={signOut}
+      disabled={busy}
+      className="flex items-center gap-2 rounded-xl border border-line bg-white/[0.04] px-3 py-1.5 text-[13px] whitespace-nowrap text-ink-2 transition hover:bg-white/[0.07] hover:text-ink disabled:opacity-60"
+    >
+      <LogOut className="size-4" />
+      {t('signout.label')}
+    </button>
   );
 }
 

@@ -1,0 +1,687 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, test } from 'node:test';
+import Fastify, { type FastifyInstance, type LightMyRequestResponse } from 'fastify';
+import { registerHealth } from '../src/health.ts';
+import { registerSecurity } from '../src/security.ts';
+
+// Ticket #46: sign-in page with sessions (server side).
+// Public interface used here:
+//   registerSecurity(app, { auth?: { username, password }, dataDir, sessionDays, now?: () => number })
+//   registers the security hook plus GET /api/auth/session, POST /api/auth/login, POST /api/auth/logout.
+// Session cookie: dns_dashboard_session (HttpOnly, SameSite=Strict, Path=/, Max-Age = sessionDays in seconds,
+// Secure on HTTPS). Throttle: 5 failed credential checks per client address (req.ip) within 15 minutes.
+
+type Auth = { username: string; password: string };
+type Res = LightMyRequestResponse;
+
+const AUTH: Auth = { username: 'dash-admin', password: 'pw-auth-Q7x!' };
+const COOKIE = 'dns_dashboard_session';
+const SEC = 1000;
+const MIN = 60 * SEC;
+const DAY = 86_400 * SEC;
+const T0 = Date.UTC(2026, 11, 1, 12, 0, 0);
+
+const dirs: string[] = [];
+after(() => {
+  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+});
+
+function tempDir(): string {
+  const d = mkdtempSync(join(tmpdir(), 'dns-dashboard-auth-test-'));
+  dirs.push(d);
+  return d;
+}
+
+/** Injectable clock (ms since epoch). */
+class Clock {
+  t = T0;
+  now = () => this.t;
+  set(ms: number) {
+    this.t = ms;
+  }
+}
+
+interface Built {
+  app: FastifyInstance;
+  clock: Clock;
+  dataDir: string;
+}
+
+/** Bare Fastify app: health, security (incl. auth routes), a dummy API route and a catch-all static route. */
+async function buildApp(opts: { auth?: Auth; dataDir?: string; sessionDays?: number; clock?: Clock } = {}): Promise<Built> {
+  const clock = opts.clock ?? new Clock();
+  const dataDir = opts.dataDir ?? tempDir();
+  const app = Fastify();
+  registerHealth(app, { version: '1.0.0' });
+  await registerSecurity(app, { auth: opts.auth, dataDir, sessionDays: opts.sessionDays ?? 30, now: clock.now });
+  app.get('/api/ping', async () => ({ pong: true }));
+  app.post('/api/ping', async () => ({ posted: true }));
+  app.get('/*', async (req, reply) =>
+    reply.type('text/html; charset=utf-8').send(`<!doctype html><title>spa</title><!-- ${req.url} -->`),
+  );
+  await app.ready();
+  return { app, clock, dataDir };
+}
+
+const basic = (username: string, password: string) =>
+  `Basic ${Buffer.from(`${username}:${password}`, 'utf8').toString('base64')}`;
+
+const withCookie = (value: string) => ({ cookie: `${COOKIE}=${value}` });
+
+/** Asserts a JSON response and returns the parsed body. */
+function jsonOf(res: Res): unknown {
+  assert.match(
+    String(res.headers['content-type'] ?? ''),
+    /^application\/json/,
+    `expected a JSON response, got ${res.statusCode} ${String(res.headers['content-type'])}: ${res.body.slice(0, 200)}`,
+  );
+  return res.json();
+}
+
+function setCookieLines(res: Res): string[] {
+  const h = res.headers['set-cookie'];
+  if (h === undefined) return [];
+  return Array.isArray(h) ? h : [String(h)];
+}
+
+interface Cookie {
+  value: string;
+  /** Attribute names lower-cased; flags map to true. */
+  attrs: Map<string, string | true>;
+}
+
+/** The Set-Cookie for the session cookie, parsed; undefined if the response sets none. */
+function sessionCookie(res: Res): Cookie | undefined {
+  const line = setCookieLines(res).find((l) => l.trimStart().startsWith(`${COOKIE}=`));
+  if (line === undefined) return undefined;
+  const [first, ...rest] = line.split(';');
+  const value = first.slice(first.indexOf('=') + 1).trim();
+  const attrs = new Map<string, string | true>();
+  for (const part of rest) {
+    const p = part.trim();
+    if (p === '') continue;
+    const eq = p.indexOf('=');
+    if (eq < 0) attrs.set(p.toLowerCase(), true);
+    else attrs.set(p.slice(0, eq).trim().toLowerCase(), p.slice(eq + 1).trim());
+  }
+  return { value, attrs };
+}
+
+/** A response "sets no session cookie" if it has none, or only one that clears it. */
+function assertNoSessionSet(res: Res): void {
+  const c = sessionCookie(res);
+  if (c === undefined) return;
+  assert.ok(c.value === '' || c.attrs.get('max-age') === '0', `unexpected session cookie: ${setCookieLines(res).join(' | ')}`);
+}
+
+async function login(app: FastifyInstance, body: unknown, opts: { ip?: string; headers?: Record<string, string> } = {}) {
+  return app.inject({
+    method: 'POST',
+    url: '/api/auth/login',
+    ...(body === undefined ? {} : { payload: body as object }),
+    headers: opts.headers,
+    remoteAddress: opts.ip,
+  });
+}
+
+/** Signs in with the given credentials, asserts success and returns the cookie value. */
+async function signIn(app: FastifyInstance, auth: Auth = AUTH, ip?: string): Promise<string> {
+  const res = await login(app, { username: auth.username, password: auth.password }, { ip });
+  assert.equal(res.statusCode, 200, `sign-in failed: ${res.statusCode} ${res.body}`);
+  const c = sessionCookie(res);
+  assert.ok(c && c.value !== '', `sign-in must set ${COOKIE}: ${setCookieLines(res).join(' | ')}`);
+  return c.value;
+}
+
+const ping = (app: FastifyInstance, headers: Record<string, string> = {}, ip?: string) =>
+  app.inject({ method: 'GET', url: '/api/ping', headers, remoteAddress: ip });
+
+const session = (app: FastifyInstance, headers: Record<string, string> = {}) =>
+  app.inject({ method: 'GET', url: '/api/auth/session', headers });
+
+/** Asserts the 401 for unauthenticated API requests: JSON body, no Basic challenge, route not run. */
+function assertUnauthorized(res: Res): void {
+  assert.equal(res.statusCode, 401, `expected 401, got ${res.statusCode}: ${res.body}`);
+  assert.equal(res.headers['www-authenticate'], undefined, 'no WWW-Authenticate header (no browser popup)');
+  assert.deepEqual(jsonOf(res), { error: 'Unauthorized' });
+}
+
+/** Asserts a 429 with Retry-After = expected seconds and no session cookie. */
+function assertThrottled(res: Res, retryAfter: number): void {
+  assert.equal(res.statusCode, 429, `expected 429, got ${res.statusCode}: ${res.body}`);
+  assert.equal(res.headers['retry-after'], String(retryAfter), 'Retry-After must hold the remaining seconds');
+  assertNoSessionSet(res);
+}
+
+/** All file contents below dir (recursive). */
+function filesIn(dir: string): Array<{ path: string; data: Buffer }> {
+  const out: Array<{ path: string; data: Buffer }> = [];
+  for (const name of readdirSync(dir)) {
+    const p = join(dir, name);
+    if (statSync(p).isDirectory()) out.push(...filesIn(p));
+    else out.push({ path: p, data: readFileSync(p) });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- AC-1
+
+test('AC-1: without auth GET /api/auth/session reports no auth required and /api/* works without credentials', async () => {
+  const { app } = await buildApp();
+  try {
+    const res = await session(app);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(jsonOf(res), { authRequired: false, authenticated: false, username: null });
+
+    const get = await ping(app);
+    assert.equal(get.statusCode, 200);
+    assert.deepEqual(get.json(), { pong: true });
+
+    const post = await app.inject({ method: 'POST', url: '/api/ping' });
+    assert.equal(post.statusCode, 200);
+    assert.deepEqual(post.json(), { posted: true });
+  } finally {
+    await app.close();
+  }
+});
+
+// ---------------------------------------------------------------- AC-2
+
+test('AC-2: with auth an /api/* route without cookie or Basic header answers 401 JSON without WWW-Authenticate', async () => {
+  const { app } = await buildApp({ auth: AUTH });
+  try {
+    assertUnauthorized(await ping(app));
+    const post = await app.inject({ method: 'POST', url: '/api/ping' });
+    assertUnauthorized(post);
+    assert.ok(!post.body.includes('posted'), 'route must not run');
+    // An unknown session cookie is no better than none.
+    assertUnauthorized(await ping(app, withCookie('not-a-real-session-token-0123456789abcdefghijklmnop')));
+  } finally {
+    await app.close();
+  }
+});
+
+test('AC-2: with auth /healthz, / and static files answer without credentials', async () => {
+  const { app } = await buildApp({ auth: AUTH });
+  try {
+    const health = await app.inject({ method: 'GET', url: '/healthz' });
+    assert.equal(health.statusCode, 200);
+    assert.deepEqual(health.json(), { status: 'ok', version: '1.0.0' });
+
+    for (const url of ['/', '/index.html', '/assets/index-abc123.js', '/favicon.svg']) {
+      const res = await app.inject({ method: 'GET', url });
+      assert.equal(res.statusCode, 200, `${url} must be public, got ${res.statusCode}`);
+      assert.ok(res.body.includes('<title>spa</title>'), `${url} must be served by the static route`);
+      assert.equal(res.headers['www-authenticate'], undefined);
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+test('AC-2: with auth GET /api/auth/session without credentials reports authRequired and not authenticated', async () => {
+  const { app } = await buildApp({ auth: AUTH });
+  try {
+    const res = await session(app);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(jsonOf(res), { authRequired: true, authenticated: false, username: null });
+  } finally {
+    await app.close();
+  }
+});
+
+/**
+ * Regression for an auth bypass via percent-encoding: the router decodes the path before matching, so an
+ * encoded spelling of /api/ping may reach the protected handler. Without credentials the answer must be the
+ * AC-2 401 or, for spellings the router does not map to the API route, the public static catch-all; never the
+ * protected route's payload.
+ */
+function assertNotReached(res: Res, label: string): void {
+  assert.ok(!/pong|posted/.test(res.body), `${label}: protected handler ran (${res.statusCode}: ${res.body})`);
+  if (res.statusCode === 401) {
+    assert.equal(res.headers['www-authenticate'], undefined, `${label}: no WWW-Authenticate header`);
+    assert.deepEqual(jsonOf(res), { error: 'Unauthorized' }, label);
+    return;
+  }
+  assert.equal(res.statusCode, 200, `${label}: expected 401 or the static route, got ${res.statusCode}: ${res.body}`);
+  assert.ok(res.body.includes('<title>spa</title>'), `${label}: expected the static route, got: ${res.body.slice(0, 200)}`);
+}
+
+test('AC-2: with auth percent-encoded spellings of a protected GET route without credentials do not reach the handler', async () => {
+  const { app } = await buildApp({ auth: AUTH });
+  try {
+    for (const url of [
+      '/%61pi/ping',
+      '/a%70i/ping',
+      '/ap%69/ping',
+      '/%61%70%69/ping',
+      '/api/%70ing',
+      '/%61pi/%70ing',
+      '/%61pi/ping?x=1',
+      '/%61pi/ping?x=%zz',
+      '/%41PI/ping',
+      '/%2561pi/ping',
+    ]) {
+      assertNotReached(await app.inject({ method: 'GET', url }), `GET ${url}`);
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+test('AC-2: with auth percent-encoded spellings of a protected POST route without credentials answer 401', async () => {
+  const { app } = await buildApp({ auth: AUTH });
+  try {
+    for (const url of ['/%61pi/ping', '/a%70i/ping', '/api/%70ing', '/%61%70%69/%70ing']) {
+      const res = await app.inject({ method: 'POST', url, headers: { 'sec-fetch-site': 'same-origin' } });
+      assert.ok(!res.body.includes('posted'), `POST ${url}: protected handler ran (${res.statusCode}: ${res.body})`);
+      assertUnauthorized(res);
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+test('AC-2: with auth malformed escapes in an API path neither reach the handler nor crash the server', async () => {
+  const { app } = await buildApp({ auth: AUTH });
+  try {
+    for (const method of ['GET', 'POST'] as const) {
+      for (const url of ['/api/%zz', '/%61pi/%zz', '/%61pi/ping%zz', '/%zzapi/ping', '/api/ping%', '/%61pi/ping%E0%A4%A']) {
+        const res = await app.inject({ method, url });
+        const label = `${method} ${url}`;
+        assert.ok(!/pong|posted/.test(res.body), `${label}: protected handler ran (${res.statusCode}: ${res.body})`);
+        assert.ok(res.statusCode < 500, `${label}: server error ${res.statusCode}: ${res.body}`);
+        assert.notEqual(res.statusCode, 200, `${label}: must not answer 200 for an API path without credentials`);
+      }
+    }
+    // The server still works afterwards.
+    assertUnauthorized(await ping(app));
+    assert.equal((await ping(app, { authorization: basic(AUTH.username, AUTH.password) })).statusCode, 200);
+  } finally {
+    await app.close();
+  }
+});
+
+// ---------------------------------------------------------------- AC-3
+
+test('AC-3: a correct sign-in answers ok with the username and sets the session cookie attributes', async () => {
+  const { app } = await buildApp({ auth: AUTH, sessionDays: 7 });
+  try {
+    const res = await login(app, { username: AUTH.username, password: AUTH.password });
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(jsonOf(res), { ok: true, username: AUTH.username });
+    const c = sessionCookie(res);
+    assert.ok(c, `expected a ${COOKIE} cookie: ${setCookieLines(res).join(' | ')}`);
+    assert.ok(c.value.length >= 43, `token must carry 256 random bits, got "${c.value}"`);
+    assert.equal(c.attrs.get('httponly'), true, 'HttpOnly');
+    assert.equal(String(c.attrs.get('samesite')).toLowerCase(), 'strict', 'SameSite=Strict');
+    assert.equal(c.attrs.get('path'), '/', 'Path=/');
+    assert.equal(c.attrs.get('max-age'), String(7 * 86_400), 'Max-Age = sessionDays in seconds');
+    assert.equal(c.attrs.has('secure'), false, 'no Secure on plain HTTP');
+
+    // Every sign-in gets its own random token.
+    const second = await signIn(app);
+    assert.notEqual(second, c.value);
+  } finally {
+    await app.close();
+  }
+});
+
+test('AC-3: Max-Age follows the configured sessionDays', async () => {
+  const { app } = await buildApp({ auth: AUTH, sessionDays: 30 });
+  try {
+    const res = await login(app, { username: AUTH.username, password: AUTH.password });
+    assert.equal(res.statusCode, 200);
+    assert.equal(sessionCookie(res)?.attrs.get('max-age'), String(30 * 86_400));
+  } finally {
+    await app.close();
+  }
+});
+
+test('AC-3: the cookie is Secure when X-Forwarded-Proto starts with https, otherwise not', async () => {
+  const { app } = await buildApp({ auth: AUTH });
+  try {
+    const cases: Array<[Record<string, string>, boolean]> = [
+      [{ 'x-forwarded-proto': 'https' }, true],
+      [{ 'x-forwarded-proto': 'https, http' }, true],
+      [{ 'x-forwarded-proto': 'http' }, false],
+      [{ 'x-forwarded-proto': 'http, https' }, false],
+      [{}, false],
+    ];
+    for (const [headers, secure] of cases) {
+      const res = await login(app, { username: AUTH.username, password: AUTH.password }, { headers });
+      assert.equal(res.statusCode, 200);
+      const c = sessionCookie(res);
+      assert.ok(c, 'session cookie set');
+      assert.equal(c.attrs.has('secure'), secure, `Secure for ${JSON.stringify(headers)}`);
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+test('AC-3: with the session cookie protected routes answer normally and the session reports the user', async () => {
+  const other: Auth = { username: 'operator', password: 'p:ss:wörd' };
+  const { app } = await buildApp({ auth: other });
+  try {
+    // Credentials come from the configuration, not a fixed value.
+    const wrong = await login(app, { username: AUTH.username, password: AUTH.password });
+    assert.equal(wrong.statusCode, 401);
+
+    const res = await login(app, { username: other.username, password: other.password });
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(jsonOf(res), { ok: true, username: 'operator' });
+    const value = sessionCookie(res)?.value;
+    assert.ok(value);
+
+    const get = await ping(app, withCookie(value));
+    assert.equal(get.statusCode, 200);
+    assert.deepEqual(get.json(), { pong: true });
+
+    const post = await app.inject({ method: 'POST', url: '/api/ping', headers: withCookie(value) });
+    assert.equal(post.statusCode, 200);
+    assert.deepEqual(post.json(), { posted: true });
+
+    const s = await session(app, withCookie(value));
+    assert.equal(s.statusCode, 200);
+    assert.deepEqual(jsonOf(s), { authRequired: true, authenticated: true, username: 'operator' });
+  } finally {
+    await app.close();
+  }
+});
+
+test('AC-3: a cross-site sign-in is rejected with 403 (Sec-Fetch-Site check covers the auth routes)', async () => {
+  const { app } = await buildApp({ auth: AUTH });
+  try {
+    const res = await login(
+      app,
+      { username: AUTH.username, password: AUTH.password },
+      { headers: { 'sec-fetch-site': 'cross-site' } },
+    );
+    assert.equal(res.statusCode, 403);
+    assertNoSessionSet(res);
+  } finally {
+    await app.close();
+  }
+});
+
+// ---------------------------------------------------------------- AC-4
+
+test('AC-4: wrong username, wrong password and malformed bodies answer the same 401 and set no cookie', async () => {
+  const { app } = await buildApp({ auth: AUTH });
+  try {
+    const cases: Array<[string, unknown, Record<string, string>?]> = [
+      ['wrong username', { username: 'dash-admin2', password: AUTH.password }],
+      ['wrong password', { username: AUTH.username, password: 'pw-auth-Q7x?' }],
+      ['password prefix', { username: AUTH.username, password: 'pw-auth' }],
+      ['empty object', {}],
+      ['missing password', { username: AUTH.username }],
+      ['non-string fields', { username: 1, password: ['pw-auth-Q7x!'] }],
+      ['JSON null', 'null', { 'content-type': 'application/json' }],
+      ['JSON string', JSON.stringify(`${AUTH.username}:${AUTH.password}`), { 'content-type': 'application/json' }],
+      ['plain text body', `${AUTH.username}:${AUTH.password}`, { 'content-type': 'text/plain' }],
+      ['no body', undefined],
+    ];
+    let n = 0;
+    for (const [label, body, headers] of cases) {
+      // A fresh address per case, so the throttle (AC-8) does not interfere.
+      const res = await login(app, body, { headers, ip: `198.51.100.${++n}` });
+      assert.equal(res.statusCode, 401, `${label}: expected 401, got ${res.statusCode}: ${res.body}`);
+      assert.deepEqual(jsonOf(res), { error: 'Invalid username or password' }, label);
+      assert.equal(res.headers['www-authenticate'], undefined, label);
+      assertNoSessionSet(res);
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+// ---------------------------------------------------------------- AC-5
+
+test('AC-5: sign-out answers 200, clears the cookie and the old cookie is rejected afterwards', async () => {
+  const { app } = await buildApp({ auth: AUTH });
+  try {
+    const value = await signIn(app);
+    assert.equal((await ping(app, withCookie(value))).statusCode, 200);
+
+    const res = await app.inject({ method: 'POST', url: '/api/auth/logout', headers: withCookie(value) });
+    assert.equal(res.statusCode, 200);
+    const cleared = sessionCookie(res);
+    assert.ok(cleared, `logout must send a ${COOKIE} Set-Cookie: ${setCookieLines(res).join(' | ')}`);
+    assert.equal(cleared.attrs.get('max-age'), '0', 'Max-Age=0 clears the cookie');
+
+    assertUnauthorized(await ping(app, withCookie(value)));
+    const s = await session(app, withCookie(value));
+    assert.deepEqual(jsonOf(s), { authRequired: true, authenticated: false, username: null });
+  } finally {
+    await app.close();
+  }
+});
+
+// ---------------------------------------------------------------- AC-6
+
+test('AC-6: a session is accepted one second before sessionDays have passed and rejected after', async () => {
+  const { app, clock } = await buildApp({ auth: AUTH, sessionDays: 2 });
+  try {
+    clock.set(T0);
+    const early = await signIn(app);
+    const late = await signIn(app);
+
+    clock.set(T0 + 2 * DAY - SEC);
+    const ok = await ping(app, withCookie(early));
+    assert.equal(ok.statusCode, 200, 'still valid one second before the limit');
+    assert.deepEqual(ok.json(), { pong: true });
+
+    clock.set(T0 + 2 * DAY + SEC);
+    assertUnauthorized(await ping(app, withCookie(late)));
+    const s = await session(app, withCookie(late));
+    assert.deepEqual(jsonOf(s), { authRequired: true, authenticated: false, username: null });
+  } finally {
+    await app.close();
+  }
+});
+
+// ---------------------------------------------------------------- AC-7
+
+test('AC-7: sessions survive a restart with the same dataDir and credentials, not with other credentials', async () => {
+  const dataDir = tempDir();
+  const first = await buildApp({ auth: AUTH, dataDir });
+  const value = await signIn(first.app);
+  await first.app.close();
+
+  const same = await buildApp({ auth: { ...AUTH }, dataDir });
+  try {
+    const res = await ping(same.app, withCookie(value));
+    assert.equal(res.statusCode, 200, 'same dataDir and credentials: session still valid');
+    assert.deepEqual(res.json(), { pong: true });
+    const s = await session(same.app, withCookie(value));
+    assert.deepEqual(jsonOf(s), { authRequired: true, authenticated: true, username: AUTH.username });
+  } finally {
+    await same.app.close();
+  }
+
+  // Control: the session lives in dataDir, not in process memory.
+  const elsewhere = await buildApp({ auth: AUTH, dataDir: tempDir() });
+  try {
+    assertUnauthorized(await ping(elsewhere.app, withCookie(value)));
+  } finally {
+    await elsewhere.app.close();
+  }
+
+  const newPassword = await buildApp({ auth: { username: AUTH.username, password: 'pw-auth-rotated-9' }, dataDir });
+  try {
+    assertUnauthorized(await ping(newPassword.app, withCookie(value)));
+  } finally {
+    await newPassword.app.close();
+  }
+});
+
+test('AC-7: a changed AUTH_USERNAME also invalidates older sessions', async () => {
+  const dataDir = tempDir();
+  const first = await buildApp({ auth: AUTH, dataDir });
+  const value = await signIn(first.app);
+  await first.app.close();
+
+  const renamed = await buildApp({ auth: { username: 'dash-admin-new', password: AUTH.password }, dataDir });
+  try {
+    assertUnauthorized(await ping(renamed.app, withCookie(value)));
+  } finally {
+    await renamed.app.close();
+  }
+});
+
+test('AC-7: the session token is not stored in dataDir in plain text', async () => {
+  const dataDir = tempDir();
+  const first = await buildApp({ auth: AUTH, dataDir });
+  const tokens = [await signIn(first.app), await signIn(first.app)];
+  await first.app.close();
+
+  const files = filesIn(dataDir);
+  assert.ok(files.length > 0, 'sessions must be persisted in dataDir');
+  for (const { path, data } of files) {
+    for (const token of tokens) {
+      assert.ok(!data.includes(token), `${path} contains a session token in plain text`);
+    }
+  }
+});
+
+// ---------------------------------------------------------------- AC-8
+
+const IP = '203.0.113.5';
+const OTHER_IP = '203.0.113.77';
+const WRONG = { username: AUTH.username, password: 'wrong-password' };
+const RIGHT = { username: AUTH.username, password: AUTH.password };
+
+async function failLogins(app: FastifyInstance, count: number, ip = IP) {
+  for (let i = 0; i < count; i++) {
+    const res = await login(app, WRONG, { ip });
+    assert.equal(res.statusCode, 401, `failed attempt ${i + 1} must answer 401, got ${res.statusCode}`);
+  }
+}
+
+test('AC-8: after 5 failed sign-ins the 6th attempt answers 429 with Retry-After even with correct credentials', async () => {
+  const { app, clock } = await buildApp({ auth: AUTH });
+  try {
+    clock.set(T0);
+    await failLogins(app, 5);
+
+    clock.set(T0 + MIN);
+    assertThrottled(await login(app, RIGHT, { ip: IP }), 14 * 60);
+
+    clock.set(T0 + 10 * MIN);
+    assertThrottled(await login(app, RIGHT, { ip: IP }), 5 * 60);
+
+    // The block is per client address.
+    const other = await login(app, RIGHT, { ip: OTHER_IP });
+    assert.equal(other.statusCode, 200, 'another address is not blocked');
+  } finally {
+    await app.close();
+  }
+});
+
+test('AC-8: after the window has passed a correct sign-in succeeds again', async () => {
+  const { app, clock } = await buildApp({ auth: AUTH });
+  try {
+    clock.set(T0);
+    await failLogins(app, 5);
+    clock.set(T0 + MIN);
+    assertThrottled(await login(app, RIGHT, { ip: IP }), 14 * 60);
+
+    clock.set(T0 + 15 * MIN + SEC);
+    const res = await login(app, RIGHT, { ip: IP });
+    assert.equal(res.statusCode, 200, `expected 200 after the window, got ${res.statusCode}: ${res.body}`);
+    assert.ok(sessionCookie(res)?.value);
+  } finally {
+    await app.close();
+  }
+});
+
+test('AC-8: failures spread over more than 15 minutes do not block', async () => {
+  const { app, clock } = await buildApp({ auth: AUTH });
+  try {
+    clock.set(T0);
+    await failLogins(app, 4);
+    clock.set(T0 + 15 * MIN + SEC);
+    await failLogins(app, 1);
+    const res = await login(app, RIGHT, { ip: IP });
+    assert.equal(res.statusCode, 200, `only one failure lies within the last 15 minutes, got ${res.statusCode}`);
+  } finally {
+    await app.close();
+  }
+});
+
+test('AC-8: a successful sign-in before the limit resets the counter', async () => {
+  const { app, clock } = await buildApp({ auth: AUTH });
+  try {
+    clock.set(T0);
+    await failLogins(app, 4);
+    assert.equal((await login(app, RIGHT, { ip: IP })).statusCode, 200);
+
+    // Without the reset these would be failures 5–8 and the block would start after the 5th.
+    await failLogins(app, 4);
+    const res = await login(app, RIGHT, { ip: IP });
+    assert.equal(res.statusCode, 200, `counter must have been reset, got ${res.statusCode}`);
+
+    // The counter still works after a reset.
+    await failLogins(app, 5);
+    assertThrottled(await login(app, RIGHT, { ip: IP }), 15 * 60);
+  } finally {
+    await app.close();
+  }
+});
+
+// ---------------------------------------------------------------- AC-9
+
+test('AC-9: a valid Basic header is accepted, invalid Basic credentials answer 401 without WWW-Authenticate', async () => {
+  const { app } = await buildApp({ auth: AUTH });
+  try {
+    const authorization = basic(AUTH.username, AUTH.password);
+    const get = await ping(app, { authorization });
+    assert.equal(get.statusCode, 200);
+    assert.deepEqual(get.json(), { pong: true });
+    const post = await app.inject({ method: 'POST', url: '/api/ping', headers: { authorization } });
+    assert.equal(post.statusCode, 200);
+    assert.deepEqual(post.json(), { posted: true });
+
+    let n = 0;
+    for (const header of [basic(AUTH.username, 'nope'), basic('someone', AUTH.password), 'Basic !!!garbage!!!']) {
+      assertUnauthorized(await ping(app, { authorization: header }, `198.51.100.${++n}`));
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+test('AC-9: failed Basic checks count towards the throttle', async () => {
+  const { app, clock } = await buildApp({ auth: AUTH });
+  try {
+    clock.set(T0);
+    for (let i = 0; i < 5; i++) assertUnauthorized(await ping(app, { authorization: basic(AUTH.username, 'nope') }, IP));
+
+    clock.set(T0 + MIN);
+    assertThrottled(await login(app, RIGHT, { ip: IP }), 14 * 60);
+    const blockedBasic = await ping(app, { authorization: basic(AUTH.username, AUTH.password) }, IP);
+    assert.equal(blockedBasic.statusCode, 429, 'while blocked, even a valid Basic header answers 429');
+    assert.ok(!blockedBasic.body.includes('pong'), 'route must not run');
+
+    const other = await ping(app, { authorization: basic(AUTH.username, AUTH.password) }, OTHER_IP);
+    assert.equal(other.statusCode, 200, 'another address is not blocked');
+  } finally {
+    await app.close();
+  }
+});
+
+test('AC-9: failed sign-ins and failed Basic checks share one counter', async () => {
+  const { app, clock } = await buildApp({ auth: AUTH });
+  try {
+    clock.set(T0);
+    await failLogins(app, 3);
+    for (let i = 0; i < 2; i++) assertUnauthorized(await ping(app, { authorization: basic('x', 'y') }, IP));
+    assertThrottled(await login(app, RIGHT, { ip: IP }), 15 * 60);
+  } finally {
+    await app.close();
+  }
+});
