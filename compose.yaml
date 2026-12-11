@@ -19,6 +19,11 @@ services:
       SYNC_PASSWORD: ${SYNC_PASSWORD}
       ORIGIN: dns1
       # Optional: update a Docker-installed AdGuard Home from the dashboard (e.g. Watchtower's HTTP API, see README).
+      # Same Docker host: the dashboard recreates the AdGuard container itself (see README). Also uncomment the socket
+      # volume and group_add below; the group id is the output of: stat -c '%g' /var/run/docker.sock
+      # DNS1_UPDATE_CONTAINER: adguardhome
+      # DOCKER_HOST: unix:///var/run/docker.sock
+      # Other host: webhook (DNS1_UPDATE_CONTAINER and DNS1_UPDATE_URL exclude each other).
       # DNS1_UPDATE_URL: http://watchtower:8080/v1/update
       # The token is a Docker secret (file ./secrets/watchtower_token); also uncomment it under secrets below.
       # DNS1_UPDATE_TOKEN_FILE: /run/secrets/watchtower_token
@@ -34,6 +39,9 @@ services:
       # - watchtower_token
     volumes:
       - dns-dashboard-data:/data
+      # - /var/run/docker.sock:/var/run/docker.sock   # root-equivalent access to this host, see README
+    # group_add:
+    #   - "998"   # group id of the socket
     networks:
       - proxy
     labels:

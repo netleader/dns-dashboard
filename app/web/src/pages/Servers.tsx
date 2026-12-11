@@ -203,7 +203,7 @@ function ServerCard({ s, updating, onUpdate }: { s: ServerDetail; updating: bool
                 {t('sv.update.button', { v: s.updateAvailable })}
               </Button>
             ) : (
-              <span className="text-xs text-ink-3">{t('sv.update.hint', { v: `${s.id.toUpperCase()}_UPDATE_URL` })}</span>
+              <span className="text-xs text-ink-3">{t('sv.update.hint', { c: `${s.id.toUpperCase()}_UPDATE_CONTAINER`, v: `${s.id.toUpperCase()}_UPDATE_URL` })}</span>
             )}
           </div>
         )}

@@ -40,6 +40,15 @@ import { registerApi } from '../src/routes/api.ts';
 //     (`update` is null when no update was started).
 //
 // AdGuardClient.beginUpdate(): POST /control/update (200 = started, any error status rejects with HttpError).
+//
+// Additions of ticket #50 (Docker update method; see the comment block of docker.test.ts for DockerClient):
+//   ServerConfig.updateContainer?: string  -> updateMethod() is 'docker' whenever it is set (before webhook/adguard).
+//   Updater options gain `docker?: DockerClient` (and keep `onChange?: () => void`). For a 'docker' server, start()
+//   records { state: 'running', method: 'docker', from, to, startedAt } and calls
+//   updateContainer(docker, cfg.updateContainer) without awaiting it (the container name comes from the config only,
+//   never from the request body). A rejection moves the update to 'failed' with the error message and calls onChange.
+//   Neither /control/update nor a webhook is called for a 'docker' server. The guards are the same as for #47.
+//   These tests load docker.ts with a dynamic import so that the #47 tests above keep running without it.
 // ------------------------------------------------------------------------------------------------------------------
 import { Updater } from '../src/update.ts';
 
@@ -69,6 +78,8 @@ interface Srv {
   online?: boolean;
   updateUrl?: string;
   updateToken?: string;
+  /** Name of the AdGuard Home container (ticket #50, method 'docker'). */
+  updateContainer?: string;
   /** What /control/update does; default: started (resolves). */
   begin?: () => Promise<unknown>;
   /** What version.json answers on a recheck; default: `info` (or an error when undefined). */
@@ -113,6 +124,10 @@ interface HarnessOptions {
   hooks?: Record<string, Responder>;
   /** getOverview returns a cached overview that is rebuilt only by deps.refresh() (like index.ts). */
   cachedOverview?: boolean;
+  /** DockerClient passed to the Updater (ticket #50). */
+  docker?: unknown;
+  /** Passed to the Updater as onChange. */
+  onChange?: () => void;
 }
 
 async function harness(srvs: Srv[], opts: HarnessOptions = {}) {
@@ -145,6 +160,7 @@ async function harness(srvs: Srv[], opts: HarnessOptions = {}) {
       color: '#fff',
       ...(srv.updateUrl ? { updateUrl: srv.updateUrl } : {}),
       ...(srv.updateToken ? { updateToken: srv.updateToken } : {}),
+      ...(srv.updateContainer ? { updateContainer: srv.updateContainer } : {}),
     };
     const state = {
       cfg,
@@ -198,7 +214,13 @@ async function harness(srvs: Srv[], opts: HarnessOptions = {}) {
     throw new TypeError(`unexpected request to ${url}`);
   };
 
-  const updater = new Updater(poller, { fetch: fakeFetch as typeof fetch, now: clock.now });
+  const updaterOptions = {
+    fetch: fakeFetch as typeof fetch,
+    now: clock.now,
+    ...(opts.docker ? { docker: opts.docker } : {}),
+    ...(opts.onChange ? { onChange: opts.onChange } : {}),
+  };
+  const updater = new Updater(poller, updaterOptions as ConstructorParameters<typeof Updater>[1]);
   const builder = new OverviewBuilder(poller);
   let cached = builder.build(clock.now());
   let refreshes = 0;
@@ -936,6 +958,295 @@ test('AC-8: update-check rechecks every server with recheck_now, fetches the cha
     assert.equal(again.statusCode, 200);
     assert.equal(h.channelCalls().length, 2, 'the release channel is fetched again');
     assert.equal(byId(await overviewServers(h), 'dns2').updateAvailable, 'v0.107.63');
+  } finally {
+    await h.app.close();
+  }
+});
+
+// ================================================================ ticket #50: Docker update method
+
+type DockerReq = { method: string; path: string; body?: unknown };
+type DockerRes = { status: number; body: string };
+
+const DOCKER_SOCK = 'unix:///var/run/docker.sock';
+
+/** Recording Docker transport; `answer` decides every response (no real Docker, no network). */
+function dockerTransport(answer: (req: DockerReq) => Promise<DockerRes>) {
+  const requests: string[] = [];
+  const transport = async (req: DockerReq) => {
+    requests.push(`${req.method.toUpperCase()} ${decodeURIComponent(req.path)}`);
+    return answer(req);
+  };
+  return { requests, transport };
+}
+
+/** A DockerClient (from the new module, loaded lazily so the #47 tests above do not depend on it). */
+async function dockerClient(host: string, transport: (req: DockerReq) => Promise<DockerRes>): Promise<unknown> {
+  const { DockerClient } = await import('../src/docker.ts');
+  return new DockerClient(host, { transport });
+}
+
+/** Docker never answers while the test runs. */
+const never = () => new Promise<DockerRes>(() => undefined);
+
+function assertNoAdGuardOrWebhook(h: Harness) {
+  assert.deepEqual(h.begins(), [], "AdGuard's /control/update is not called");
+  assert.deepEqual(h.hookCalls(), [], 'no webhook is called');
+}
+
+// ---------------------------------------------------------------- #50 AC-2
+
+test('AC-2: a server with updateContainer has updateMethod "docker", also when AdGuard can update itself', async () => {
+  const h = await harness(
+    [
+      { id: 'dns1', name: 'Falcon', info: native(), updateContainer: 'agh-falcon' },
+      { id: 'dns2', name: 'Heron', info: docker(), updateContainer: 'agh-heron' },
+      { id: 'dns3', name: 'Ibis', info: native() },
+      { id: 'dns4', name: 'Jay', info: docker(), updateUrl: HOOK_URL },
+    ],
+    { latestRelease: CHANNEL },
+  );
+  try {
+    await assertField(h, 'dns1', 'updateMethod', 'docker');
+    await assertField(h, 'dns2', 'updateMethod', 'docker');
+    // Without updateContainer the method is unchanged from #47.
+    await assertField(h, 'dns3', 'updateMethod', 'adguard');
+    await assertField(h, 'dns4', 'updateMethod', 'webhook');
+    await assertField(h, 'dns2', 'updateAvailable', CHANNEL);
+  } finally {
+    await h.app.close();
+  }
+});
+
+test('AC-2: a docker server without any version info still has updateMethod "docker"', async () => {
+  const h = await harness([{ id: 'dns1', name: 'Falcon', updateContainer: 'adguardhome' }]);
+  try {
+    await assertField(h, 'dns1', 'updateMethod', 'docker');
+  } finally {
+    await h.app.close();
+  }
+});
+
+// ---------------------------------------------------------------- #50 AC-3
+
+test('AC-3: POST /api/actions/update for a docker server answers 202 without waiting for Docker and records method "docker"', async () => {
+  const d = dockerTransport(never);
+  const h = await harness(
+    [
+      { id: 'dns1', name: 'Falcon', info: native() },
+      { id: 'dns2', name: 'Heron', info: docker(), updateContainer: 'agh-heron' },
+    ],
+    { latestRelease: CHANNEL, docker: await dockerClient(DOCKER_SOCK, d.transport) },
+  );
+  try {
+    // A container name in the request body is ignored: the target comes from the configuration only.
+    const res = await startUpdate(h, { server: 'dns2', container: 'dns-dashboard' });
+    assert.equal(res.status, 202);
+    assert.deepEqual(res.body, { ok: true });
+    await assertField(h, 'dns2', 'update', { state: 'running', method: 'docker', from: CURRENT, to: CHANNEL, startedAt: T0 });
+    await assertField(h, 'dns1', 'update', null);
+    assertNoAdGuardOrWebhook(h);
+
+    await eventually(() => assert.ok(d.requests.some((r) => /^GET \/(v[\d.]+\/)?containers\/agh-heron\/json/.test(r)), JSON.stringify(d.requests)));
+    assert.ok(!d.requests.some((r) => r.includes('dns-dashboard')), `the request body must not choose the container: ${JSON.stringify(d.requests)}`);
+    assertNoAdGuardOrWebhook(h);
+  } finally {
+    await h.app.close();
+  }
+});
+
+test('AC-3: the #47 guards apply to docker servers and nothing reaches Docker when they refuse', async () => {
+  const d = dockerTransport(never);
+  const client = await dockerClient(DOCKER_SOCK, d.transport);
+
+  // Unknown server, no available update.
+  const noUpdate = await harness(
+    [
+      { id: 'dns1', name: 'Falcon', info: docker(), updateContainer: 'agh-falcon' },
+      { id: 'dns2', name: 'Heron', info: native() },
+    ],
+    { latestRelease: CURRENT, docker: client },
+  );
+  try {
+    assert.equal((await startUpdate(noUpdate, { server: 'dns9' })).status, 400);
+    assert.equal((await startUpdate(noUpdate, { server: 'dns1' })).status, 409);
+    assertNoAdGuardOrWebhook(noUpdate);
+    await assertField(noUpdate, 'dns1', 'update', null);
+  } finally {
+    await noUpdate.app.close();
+  }
+
+  // Offline target.
+  const offline = await harness(
+    [
+      { id: 'dns1', name: 'Falcon', info: docker(), updateContainer: 'agh-falcon', online: false },
+      { id: 'dns2', name: 'Heron', info: native() },
+    ],
+    { latestRelease: CHANNEL, docker: client },
+  );
+  try {
+    assert.equal((await startUpdate(offline, { server: 'dns1', force: true })).status, 409);
+    await assertField(offline, 'dns1', 'update', null);
+  } finally {
+    await offline.app.close();
+  }
+
+  // No other server online: 409 without force, 202 with force.
+  const alone = await harness(
+    [
+      { id: 'dns1', name: 'Falcon', info: docker(), updateContainer: 'agh-falcon' },
+      { id: 'dns2', name: 'Heron', info: native(), online: false },
+    ],
+    { latestRelease: CHANNEL, docker: client },
+  );
+  try {
+    assert.equal((await startUpdate(alone, { server: 'dns1' })).status, 409);
+    await flush();
+    assert.deepEqual(d.requests, [], 'Docker is not contacted when a guard refuses');
+    await assertField(alone, 'dns1', 'update', null);
+
+    const forced = await startUpdate(alone, { server: 'dns1', force: true });
+    assert.equal(forced.status, 202);
+    assert.equal((await updateOf(alone, 'dns1'))?.method, 'docker');
+    await eventually(() => assert.ok(d.requests.some((r) => r.includes('/containers/agh-falcon/json')), JSON.stringify(d.requests)));
+    assertNoAdGuardOrWebhook(alone);
+  } finally {
+    await alone.app.close();
+  }
+});
+
+test('AC-3: while a docker update runs, starting another update is 409', async () => {
+  const d = dockerTransport(never);
+  const h = await harness(
+    [
+      { id: 'dns1', name: 'Falcon', info: docker(), updateContainer: 'agh-falcon' },
+      { id: 'dns2', name: 'Heron', info: native() },
+    ],
+    { latestRelease: CHANNEL, docker: await dockerClient(DOCKER_SOCK, d.transport) },
+  );
+  try {
+    assert.equal((await startUpdate(h, { server: 'dns1' })).status, 202);
+    assert.equal((await updateOf(h, 'dns1'))?.method, 'docker');
+    for (const server of ['dns1', 'dns2']) {
+      const res = await startUpdate(h, { server, force: true });
+      assert.equal(res.status, 409, `second start for ${server}`);
+      assert.equal(typeof res.body.error, 'string');
+    }
+    assert.deepEqual(h.begins(), [], 'dns2 was not started');
+    await assertField(h, 'dns2', 'update', null);
+  } finally {
+    await h.app.close();
+  }
+});
+
+// ---------------------------------------------------------------- #50 AC-8
+
+for (const [code, host, message] of [
+  ['EACCES', 'unix:///var/run/docker.sock', 'connect EACCES /var/run/docker.sock'],
+  ['ENOENT', 'unix:///run/docker.sock', 'connect ENOENT /run/docker.sock'],
+  ['ECONNREFUSED', 'tcp://docker-socket-proxy:2375', 'connect ECONNREFUSED 172.18.0.9:2375'],
+]) {
+  test(`AC-8: Docker unreachable (${code}) marks the update failed with "Cannot reach Docker at ${host}: …" and calls onChange`, async () => {
+    const d = dockerTransport(() => Promise.reject(Object.assign(new Error(message), { code, errno: -1, syscall: 'connect' })));
+    let changes = 0;
+    const h = await harness(
+      [
+        { id: 'dns1', name: 'Falcon', info: native() },
+        { id: 'dns2', name: 'Heron', info: docker(), updateContainer: 'agh-heron' },
+      ],
+      { latestRelease: CHANNEL, docker: await dockerClient(host, d.transport), onChange: () => changes++ },
+    );
+    try {
+      assert.equal((await startUpdate(h, { server: 'dns2' })).status, 202);
+      await eventually(async () => assert.equal((await updateOf(h, 'dns2'))?.state, 'failed'));
+      const update = await updateOf(h, 'dns2');
+      assert.equal(update?.method, 'docker');
+      assert.equal(update?.from, CURRENT);
+      assert.equal(update?.to, CHANNEL);
+      const error = String(update?.error);
+      assert.ok(error.startsWith(`Cannot reach Docker at ${host}: `), `error: ${error}`);
+      if (code === 'EACCES') assert.match(error, /group_add/);
+      assert.ok(changes >= 1, 'onChange is called');
+      assertNoAdGuardOrWebhook(h);
+    } finally {
+      await h.app.close();
+    }
+  });
+}
+
+test('AC-8: Docker answering 404 for the container marks the update failed with Container "<name>" not found', async () => {
+  const d = dockerTransport(async (req) => ({
+    status: 404,
+    body: JSON.stringify({ message: `No such container: ${decodeURIComponent(req.path).split('/').at(-2)}` }),
+  }));
+  let changes = 0;
+  const h = await harness(
+    [
+      { id: 'dns1', name: 'Falcon', info: native() },
+      { id: 'dns2', name: 'Heron', info: docker(), updateContainer: 'agh-heron' },
+    ],
+    { latestRelease: CHANNEL, docker: await dockerClient(DOCKER_SOCK, d.transport), onChange: () => changes++ },
+  );
+  try {
+    assert.equal((await startUpdate(h, { server: 'dns2' })).status, 202);
+    await eventually(async () => assert.equal((await updateOf(h, 'dns2'))?.state, 'failed'));
+    const update = await updateOf(h, 'dns2');
+    assert.equal(update?.method, 'docker');
+    assert.match(String(update?.error), /Container "agh-heron" not found/);
+    assert.ok(changes >= 1, 'onChange is called');
+    assertNoAdGuardOrWebhook(h);
+  } finally {
+    await h.app.close();
+  }
+});
+
+// ---------------------------------------------------------------- #50 R-3 (AC-3): no overlapping Docker runs
+
+test('AC-3 (R-3): a Docker update still in flight after the 10-minute timeout blocks new updates with 409 until it settles', async () => {
+  // The first Docker request (inspect of agh-falcon) is answered only when the test says so; later ones never.
+  const gate = deferred<DockerRes>();
+  let first = true;
+  const d = dockerTransport(() => {
+    if (!first) return never();
+    first = false;
+    return gate.promise;
+  });
+  const h = await harness(
+    [
+      { id: 'dns1', name: 'Falcon', info: docker(), updateContainer: 'agh-falcon' },
+      { id: 'dns2', name: 'Heron', info: docker(), updateContainer: 'agh-heron' },
+    ],
+    { latestRelease: CHANNEL, docker: await dockerClient(DOCKER_SOCK, d.transport) },
+  );
+  try {
+    assert.equal((await startUpdate(h, { server: 'dns1' })).status, 202);
+    await eventually(() => assert.equal(d.requests.length, 1, JSON.stringify(d.requests)));
+
+    // The 10-minute limit marks the update failed while Docker is still working on it.
+    h.clock.advance(TEN_MINUTES);
+    h.updater.observe();
+    const timedOut = await updateOf(h, 'dns1');
+    assert.equal(timedOut?.state, 'failed');
+    assert.equal(timedOut?.error, 'Timeout');
+
+    for (const server of ['dns1', 'dns2']) {
+      const res = await startUpdate(h, { server, force: true });
+      assert.equal(res.status, 409, `start for ${server} while the Docker run is in flight`);
+      assert.equal(typeof res.body.error, 'string');
+    }
+    await flush();
+    assert.equal(d.requests.length, 1, `no second Docker run: ${JSON.stringify(d.requests)}`);
+    await assertField(h, 'dns2', 'update', null);
+    assert.equal((await updateOf(h, 'dns1'))?.state, 'failed', 'the refused start does not reset the failed state');
+
+    // The first run settles (Docker finally answers); now a new update can be started.
+    gate.resolve({ status: 404, body: JSON.stringify({ message: 'No such container: agh-falcon' }) });
+    await flush();
+    const res = await startUpdate(h, { server: 'dns2' });
+    assert.equal(res.status, 202);
+    assert.equal((await updateOf(h, 'dns2'))?.state, 'running');
+    await eventually(() => assert.ok(d.requests.some((r) => r.includes('/containers/agh-heron/json')), JSON.stringify(d.requests)));
+    assertNoAdGuardOrWebhook(h);
   } finally {
     await h.app.close();
   }

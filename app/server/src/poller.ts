@@ -45,7 +45,7 @@ export interface ServerState {
 
 export interface UpdateState {
   state: 'running' | 'done' | 'failed';
-  method: 'adguard' | 'webhook';
+  method: 'adguard' | 'webhook' | 'docker';
   from: string;
   to: string;
   startedAt: number;

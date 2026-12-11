@@ -44,6 +44,8 @@ Everything is configured with environment variables. Every variable also accepts
 | `DNS{n}_DNS_ADDRESS` | no | host of the URL | host or host:port | Address of the port-53 probe |
 | `DNS{n}_UPDATE_URL` | no | – | http(s) URL | Webhook that updates this server (e.g. Watchtower's HTTP API); enables the update button for Docker installs |
 | `DNS{n}_UPDATE_TOKEN` | no | – | text | Sent as `Authorization: Bearer <token>` to `DNS{n}_UPDATE_URL`; requires it, never logged or shown |
+| `DNS{n}_UPDATE_CONTAINER` | no | – | container name | AdGuard Home container on the Docker host reached by `DOCKER_HOST`; the dashboard recreates it with the newest image (excludes `DNS{n}_UPDATE_URL`) |
+| `DOCKER_HOST` | no | `unix:///var/run/docker.sock` | `unix:///path` or `tcp://host:port` | Docker Engine API for `DNS{n}_UPDATE_CONTAINER` (plain HTTP for `tcp://`, meant for a socket proxy) |
 | `SYNC_URL` | no | – | http(s) URL | AdGuard Home Sync API |
 | `SYNC_USERNAME` / `SYNC_PASSWORD` | no | – | text | Sync login; only together |
 | `ORIGIN` | no | `auto` | `auto`, `dns1` … `dns4` | Server that receives custom rules. `auto` takes it from AdGuard Home Sync |
@@ -85,12 +87,46 @@ The dashboard can pause protection and write allow and block rules on all your D
 
 ## Updating AdGuard Home from the dashboard
 
-The "Servers & sync" page shows when a newer AdGuard Home version exists and can start the update. Updating restarts DNS on that server, so only one server is updated at a time and the dashboard asks for confirmation (and warns when no other server is online). The method is chosen per server:
-
-- **Native install (`adguard`):** when AdGuard Home reports `can_autoupdate: true`, the dashboard calls its own `POST /control/update`. Nothing to configure.
-- **Docker install (`webhook`):** the container cannot replace its own image. Set `DNS{n}_UPDATE_URL` (and optionally `DNS{n}_UPDATE_TOKEN`, or `DNS{n}_UPDATE_TOKEN_FILE` for a Docker secret). The URL must not contain embedded credentials (`user:pass@`); the token goes in `DNS{n}_UPDATE_TOKEN`. The dashboard sends `POST <url>` with an empty body and `Authorization: Bearer <token>`. Any endpoint answering 2xx works. The documented setup is [Watchtower](https://github.com/nicholas-fedor/watchtower) in HTTP API mode, scoped to the AdGuard container by a label. The request may take up to 10 minutes, the update counts as failed after that.
+The "Servers & sync" page shows when a newer AdGuard Home version exists and can start the update. Updating restarts DNS on that server, so only one server is updated at a time and the dashboard asks for confirmation (and warns when no other server is online). The method is chosen per server: `DNS{n}_UPDATE_CONTAINER` selects `docker`, otherwise `DNS{n}_UPDATE_URL` selects `webhook`, otherwise `adguard` is used when AdGuard Home supports it. Setting both `DNS{n}_UPDATE_CONTAINER` and `DNS{n}_UPDATE_URL` is a startup error.
 
 The official AdGuard Home image disables the built-in update check, so for such servers the dashboard reads the latest version from the release channel (`UPDATE_CHECK_URL`, every 6 hours and on "Check for updates").
+
+### Native install (`adguard`)
+
+When AdGuard Home reports `can_autoupdate: true`, the dashboard calls its own `POST /control/update`. Nothing to configure.
+
+### Docker on the same host as the dashboard (`docker`)
+
+The simple setup: the dashboard talks to the Docker Engine API and recreates the AdGuard Home container itself, with nothing else to deploy.
+
+1. Mount the Docker socket into the dashboard.
+2. The image runs as user `node`, so add the socket's group id with `group_add`. Find it with `stat -c '%g' /var/run/docker.sock`.
+3. Set `DNS1_UPDATE_CONTAINER=<container name>` (the name of the AdGuard Home container).
+
+```yaml
+services:
+  dns-dashboard:
+    environment:
+      DNS1_UPDATE_CONTAINER: adguardhome
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    group_add:
+      - "998"   # output of: stat -c '%g' /var/run/docker.sock
+```
+
+An update pulls the image the container was created from, and if there is a newer image, stops the container, recreates it from the new image and starts it, like `docker compose pull && docker compose up -d` would. The container keeps its existing settings (ports, volumes, networks, environment, labels); the old container is removed when the new one runs, and restored if the new one fails to start. Notes:
+
+- The AdGuard container must use a moving tag such as `latest`. A pinned version (`adguard/adguardhome:v0.107.59`) yields "Image is already up to date"; an image pinned by digest cannot be updated.
+- Private registries are not supported. The dashboard never updates itself.
+- `DOCKER_HOST` selects the Docker API: `unix:///var/run/docker.sock` (default) or `tcp://host:port` (plain HTTP).
+- On startup the log says whether the Docker API is reachable.
+- After an update through the dashboard, the next `docker compose up -d` may recreate the container once more (Compose compares its own image label); this is harmless and keeps the volumes.
+
+**Security:** access to the Docker socket is root-equivalent on that host. Anyone who controls the dashboard can start containers with full access to the host. Use sign-in (`AUTH_USERNAME`) and keep the dashboard off the public internet. The hardened alternative is a socket proxy such as [docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy) that only exposes what is needed. The proxy must allow reading and creating, stopping, starting, renaming and removing containers, pulling and inspecting images, and connecting networks. With `tecnativa/docker-socket-proxy` that is, for example, `CONTAINERS=1`, `IMAGES=1`, `NETWORKS=1`, `POST=1` and `DELETE=1`; check that proxy's documentation for what your version needs. Then do not mount the socket into the dashboard and set `DOCKER_HOST=tcp://socket-proxy:2375`.
+
+### Docker on another host (`webhook`)
+
+If the AdGuard container runs on another Docker host, the dashboard cannot reach its Docker API. Set `DNS{n}_UPDATE_URL` (and optionally `DNS{n}_UPDATE_TOKEN`, or `DNS{n}_UPDATE_TOKEN_FILE` for a Docker secret). The URL must not contain embedded credentials (`user:pass@`); the token goes in `DNS{n}_UPDATE_TOKEN`. The dashboard sends `POST <url>` with an empty body and `Authorization: Bearer <token>`. Any endpoint answering 2xx works. The documented setup is [Watchtower](https://github.com/nicholas-fedor/watchtower) in HTTP API mode, scoped to the AdGuard container by a label. The request may take up to 10 minutes, the update counts as failed after that.
 
 Watchtower example (`containrrr/watchtower` was archived in December 2025; `nickfedor/watchtower` is the maintained fork). Watchtower must run on the Docker host of the AdGuard container and be reachable from the dashboard:
 
@@ -174,6 +210,7 @@ Dockerfile, compose.yaml     image and example deployment
 app/server/                  Node 24 + Fastify, TypeScript (runs via type stripping, no build step)
   src/config.ts              environment configuration and validation
   src/security.ts            Sign-in sessions, throttle, Basic Auth for API clients, cross-site protection
+  src/docker.ts              Docker Engine API client, recreates a container with a newer image
   src/update.ts              starts AdGuard Home updates and follows their progress
   src/poller.ts              polls AdGuard Home, Sync and DNS (port 53)
   src/db/                    SQLite history: ingest, rollups, statistics queries
