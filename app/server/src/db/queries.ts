@@ -101,6 +101,27 @@ export class StatsQueries {
     return { sql: `server IN (${servers.map(() => '?').join(',')})`, params: servers };
   }
 
+  /** Count and median of elapsed_ms per server for query-log entries in [now - windowMs, now). */
+  recentProcessing(servers: string[], now = Date.now(), windowMs = 3_600_000): Map<string, { count: number; medianMs: number }> {
+    const out = new Map<string, { count: number; medianMs: number }>();
+    if (!servers.length) return out;
+    const where = this.inServers(servers);
+    const rows = this.h.db
+      .prepare(`SELECT server, elapsed_ms AS ms FROM raw.queries WHERE ${where.sql} AND ts >= ? AND ts < ? ORDER BY server, elapsed_ms`)
+      .all(...where.params, (now - windowMs) * 1000, now * 1000) as { server: string; ms: number }[];
+    const byServer = new Map<string, number[]>();
+    for (const r of rows) {
+      const list = byServer.get(r.server);
+      if (list) list.push(r.ms);
+      else byServer.set(r.server, [r.ms]);
+    }
+    for (const [server, v] of byServer) {
+      const mid = v.length >> 1;
+      out.set(server, { count: v.length, medianMs: v.length % 2 ? v[mid] : (v[mid - 1] + v[mid]) / 2 });
+    }
+    return out;
+  }
+
   /**
    * Per server and hour: AdGuard's own counters where we have them,
    * otherwise counts derived from the query log.

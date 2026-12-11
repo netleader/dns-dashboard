@@ -31,6 +31,8 @@ export interface Alert {
 
 const SLOW_DNS_MS = 150;
 const SLOW_PROCESSING_MS = 100;
+/** Minimum logged queries in the last hour for the median rule; fewer falls back to AdGuard's 24h average. */
+const MIN_RECENT_QUERIES = 20;
 
 /** A filter list is stale when it missed two update intervals (at least one day). */
 export function isStale(lastUpdated: string | undefined, intervalHours: number, now = Date.now()): boolean {
@@ -105,6 +107,7 @@ export function computeAlerts(
   drift: DriftReport,
   now = Date.now(),
   latestRelease?: string,
+  recent?: Map<string, { count: number; medianMs: number }>,
 ): Alert[] {
   const alerts: Alert[] = [];
   for (const s of servers) {
@@ -122,8 +125,17 @@ export function computeAlerts(
       else add({ level: 'warning', code: 'protection_off' }, 'protection');
     }
     if (s.status && !s.status.running) add({ level: 'critical', code: 'not_running' }, 'running');
-    const avgMs = (s.stats?.avg_processing_time ?? 0) * 1000;
-    if (avgMs > SLOW_PROCESSING_MS) add({ level: 'warning', code: 'slow_processing', params: { ms: Math.round(avgMs) } }, 'processing');
+    const r = recent?.get(id);
+    if (r && r.count >= MIN_RECENT_QUERIES) {
+      if (r.medianMs > SLOW_PROCESSING_MS) {
+        add({ level: 'warning', code: 'slow_processing', params: { ms: Math.round(r.medianMs), basis: 'median' } }, 'processing');
+      }
+    } else {
+      const avgMs = (s.stats?.avg_processing_time ?? 0) * 1000;
+      if (avgMs > SLOW_PROCESSING_MS) {
+        add({ level: 'warning', code: 'slow_processing', params: { ms: Math.round(avgMs), basis: 'avg' } }, 'processing');
+      }
+    }
     const newVersion = updateAvailable(s, latestRelease);
     if (newVersion) add({ level: 'info', code: 'update', params: { version: newVersion } }, 'update');
     const interval = s.filtering?.interval ?? 0;
