@@ -10,7 +10,7 @@ import type { Poller, ServerState } from '../src/poller.ts';
 import type { DnsProbeResult } from '../src/probe/dns.ts';
 import { registerApi } from '../src/routes/api.ts';
 import type { Readiness, Rollout as RolloutClass } from '../src/rollout.ts';
-import { Updater } from '../src/update.ts';
+import { IMAGE_RECHECK_MS, Updater } from '../src/update.ts';
 // ------------------------------------------------------------------------------------------------------------------
 // Public interface fixed by these tests (ticket #54). Everything else is up to the implementation.
 //
@@ -149,6 +149,8 @@ interface HarnessOptions {
   docker?: (req: DockerRequest) => Promise<DockerResponse>;
   /** getOverview returns a cached overview that only deps.refresh() rebuilds (like index.ts). */
   cachedOverview?: boolean;
+  /** Passed to the Updater as `onChange`. */
+  onChange?: () => void;
 }
 
 interface Begin {
@@ -328,7 +330,12 @@ async function harness(srvs: Srv[], opts: HarnessOptions = {}) {
   };
 
   const docker = opts.docker ? new DockerClient(DOCKER_SOCK, { transport: opts.docker }) : undefined;
-  const updater = new Updater(poller, { fetch: fakeFetch as typeof fetch, now: clock.now, ...(docker ? { docker } : {}) });
+  const updater = new Updater(poller, {
+    fetch: fakeFetch as typeof fetch,
+    now: clock.now,
+    ...(docker ? { docker } : {}),
+    ...(opts.onChange ? { onChange: opts.onChange } : {}),
+  });
 
   /** What the poller would see at the current virtual time (it keeps the last status while a server is down). */
   function pollerTick() {
@@ -1207,6 +1214,350 @@ test('AC-8: update-check repeats the image lookup for docker servers with an ava
     assert.equal(d.distributionCalls().length, 4);
     await assertReadiness(h, 'dns2', 'waiting');
     assertNoPull(d);
+  } finally {
+    await h.app.close();
+  }
+});
+
+// ---------------------------------------------------------------- AC-2 (D-1): image re-check
+//
+// Decision D-1 (ticket comment): `Updater.refreshImages(): Promise<void>` re-runs the registry lookup (no pull) for every
+// 'docker' server with an available update whose `ServerState.image` is missing, or whose last lookup said "no newer
+// image" or failed and is at least IMAGE_RECHECK_MS (30 min, injected `now`) old. Known newer (no error) -> no lookup.
+// One refresh at a time; never throws (failure -> { newer: true, error }); no Docker I/O when nothing is due; onChange
+// only when an image state changed. A lookup by checkImages() starts the 30-minute window too.
+
+const IMG_REF = 'adguard/adguardhome:latest';
+const RUNNING_DIGEST = digest('11');
+const PUBLISHED_DIGEST = digest('22');
+const MIN = 60_000;
+
+/** Container 'adguardhome' runs the image with RUNNING_DIGEST; the registry answers `answer` for its reference. */
+function imageDocker(answer: RegistryAnswer = RUNNING_DIGEST) {
+  const img = imageId('a1');
+  return fakeDocker(
+    [{ name: 'adguardhome', ref: IMG_REF, image: img }],
+    [{ id: img, tags: [IMG_REF], repoDigests: [`adguard/adguardhome@${RUNNING_DIGEST}`] }],
+    { [IMG_REF]: answer },
+  );
+}
+
+/** Falcon (adguard, origin) and Heron (docker container 'adguardhome'), both with an update to TARGET; counts onChange. */
+async function imageWorld(transport?: (req: DockerRequest) => Promise<DockerResponse>, srvs?: Srv[]) {
+  const changes = { n: 0 };
+  const h = await harness(
+    srvs ?? [
+      { id: 'dns1', name: 'Falcon', info: native() },
+      { id: 'dns2', name: 'Heron', info: dockerInfo(), updateContainer: 'adguardhome' },
+    ],
+    {
+      latestRelease: TARGET,
+      ...(transport ? { docker: transport } : {}),
+      onChange: () => {
+        changes.n++;
+      },
+    },
+  );
+  return { h, changes, heron: h.serverState('dns2') };
+}
+
+const atMin = (h: Harness, minutes: number) => {
+  h.clock.t = T0 + minutes * MIN;
+};
+
+test('AC-2 (D-1): IMAGE_RECHECK_MS is 30 minutes', () => {
+  assert.equal(IMAGE_RECHECK_MS, 30 * MIN);
+});
+
+test('AC-2 (D-1): refreshImages looks up a docker server with an update and no image state: waiting -> ready once the registry has a newer image, onChange once', async () => {
+  const d = imageDocker(PUBLISHED_DIGEST);
+  const { h, changes, heron } = await imageWorld(d.transport);
+  try {
+    assert.equal(heron.image, undefined);
+    await assertReadiness(h, 'dns2', 'waiting');
+    assert.equal((await overview(h)).rolloutOffer, null, 'nothing offered while the image state is missing');
+
+    await h.updater.refreshImages();
+    assert.equal(d.distributionCalls().length, 1, JSON.stringify(d.calls));
+    assert.deepEqual(heron.image, { newer: true });
+    await assertReadiness(h, 'dns2', 'ready');
+    assert.deepEqual((await overview(h)).rolloutOffer, { target: TARGET, servers: ['dns2', 'dns1'], excluded: [] });
+    assert.equal(changes.n, 1, 'onChange once for the changed image state');
+    assertNoPull(d);
+  } finally {
+    await h.app.close();
+  }
+});
+
+test('AC-2 (D-1): refreshImages looks up a docker server without image state and stores "no newer image" (stays waiting)', async () => {
+  const d = imageDocker(RUNNING_DIGEST);
+  const { h, heron } = await imageWorld(d.transport);
+  try {
+    await h.updater.refreshImages();
+    assert.equal(d.distributionCalls().length, 1, JSON.stringify(d.calls));
+    assert.deepEqual(heron.image, { newer: false });
+    await assertReadiness(h, 'dns2', 'waiting');
+    assertNoPull(d);
+  } finally {
+    await h.app.close();
+  }
+});
+
+test('AC-2 (D-1): a "no newer image" result younger than 30 minutes is not looked up again (no Docker I/O, no onChange)', async () => {
+  const d = imageDocker(RUNNING_DIGEST);
+  const { h, changes, heron } = await imageWorld(d.transport);
+  try {
+    await h.updater.checkImages();
+    assert.deepEqual(heron.image, { newer: false });
+    const calls = d.calls.length;
+    changes.n = 0;
+    // The image is published meanwhile; a lookup would see it.
+    d.registry[IMG_REF] = PUBLISHED_DIGEST;
+    for (const t of [0, 1 / 60, 10, 29]) {
+      atMin(h, t);
+      await h.updater.refreshImages();
+    }
+    h.clock.t = T0 + IMAGE_RECHECK_MS - 1;
+    await h.updater.refreshImages();
+    assert.equal(d.calls.length, calls, `no Docker I/O before 30 minutes: ${JSON.stringify(d.calls.slice(calls))}`);
+    assert.equal(changes.n, 0);
+    assert.deepEqual(heron.image, { newer: false });
+    await assertReadiness(h, 'dns2', 'waiting');
+  } finally {
+    await h.app.close();
+  }
+});
+
+test('AC-2 (D-1): a "no newer image" result 30 minutes old is looked up again; the changed state calls onChange once and makes the server ready', async () => {
+  const d = imageDocker(RUNNING_DIGEST);
+  const { h, changes, heron } = await imageWorld(d.transport);
+  try {
+    await h.updater.checkImages();
+    changes.n = 0;
+    d.registry[IMG_REF] = PUBLISHED_DIGEST;
+    h.clock.t = T0 + IMAGE_RECHECK_MS;
+    await h.updater.refreshImages();
+    assert.equal(d.distributionCalls().length, 2, JSON.stringify(d.calls));
+    assert.deepEqual(heron.image, { newer: true });
+    assert.equal(changes.n, 1, 'onChange exactly once');
+    await assertReadiness(h, 'dns2', 'ready');
+    assertNoPull(d);
+  } finally {
+    await h.app.close();
+  }
+});
+
+test('AC-2 (D-1): an unchanged lookup result calls no onChange, and the refresh lookup starts a new 30-minute window', async () => {
+  const d = imageDocker(RUNNING_DIGEST);
+  const { h, changes, heron } = await imageWorld(d.transport);
+  try {
+    await h.updater.checkImages();
+    changes.n = 0;
+    atMin(h, 30);
+    await h.updater.refreshImages();
+    assert.equal(d.distributionCalls().length, 2, 'looked up again after 30 minutes');
+    assert.deepEqual(heron.image, { newer: false });
+    assert.equal(changes.n, 0, 'no onChange for an unchanged image state');
+
+    const calls = d.calls.length;
+    atMin(h, 59);
+    await h.updater.refreshImages();
+    assert.equal(d.calls.length, calls, 'the window counts from the last lookup (minute 30), not from the first');
+    atMin(h, 60);
+    await h.updater.refreshImages();
+    assert.equal(d.distributionCalls().length, 3);
+    assert.equal(changes.n, 0);
+  } finally {
+    await h.app.close();
+  }
+});
+
+test('AC-2 (D-1): a failed lookup is stored as { newer: true, error } and retried after 30 minutes, not before', async () => {
+  const d = imageDocker(RUNNING_DIGEST);
+  d.state.unreachable = { code: 'ECONNREFUSED', message: 'connect ECONNREFUSED /var/run/docker.sock' };
+  const { h, changes, heron } = await imageWorld(d.transport);
+  try {
+    await assert.doesNotReject(h.updater.refreshImages());
+    assert.equal(heron.image?.newer, true);
+    assert.match(String(heron.image?.error), /ECONNREFUSED/);
+    await assertReadiness(h, 'dns2', 'ready', /ECONNREFUSED/);
+    assert.equal(changes.n, 1);
+
+    d.state.unreachable = undefined;
+    const calls = d.calls.length;
+    atMin(h, 29);
+    await h.updater.refreshImages();
+    assert.equal(d.calls.length, calls, 'no retry before 30 minutes');
+    assert.match(String(heron.image?.error), /ECONNREFUSED/);
+
+    atMin(h, 30);
+    await h.updater.refreshImages();
+    assert.equal(d.distributionCalls().length, 1, `retried at 30 minutes: ${JSON.stringify(d.calls)}`);
+    assert.deepEqual(heron.image, { newer: false });
+    await assertReadiness(h, 'dns2', 'waiting');
+    assert.equal(changes.n, 2);
+    assertNoPull(d);
+  } finally {
+    await h.app.close();
+  }
+});
+
+test('AC-2 (D-1): a server whose image is known to be newer is never looked up again (no Docker I/O, no onChange)', async () => {
+  const d = imageDocker(PUBLISHED_DIGEST);
+  const { h, changes, heron } = await imageWorld(d.transport);
+  try {
+    await h.updater.checkImages();
+    assert.deepEqual(heron.image, { newer: true });
+    const calls = d.calls.length;
+    changes.n = 0;
+    // A lookup now would say "no newer image".
+    d.registry[IMG_REF] = RUNNING_DIGEST;
+    for (const t of [0, 1, 30, 31, 6 * 60, 48 * 60]) {
+      atMin(h, t);
+      await h.updater.refreshImages();
+    }
+    assert.equal(d.calls.length, calls, `no Docker I/O: ${JSON.stringify(d.calls.slice(calls))}`);
+    assert.equal(changes.n, 0);
+    assert.deepEqual(heron.image, { newer: true });
+    await assertReadiness(h, 'dns2', 'ready');
+  } finally {
+    await h.app.close();
+  }
+});
+
+test('AC-2 (D-1): servers without an available update or without the docker method are never looked up', async () => {
+  const d = imageDocker(PUBLISHED_DIGEST);
+  const { h, changes } = await imageWorld(d.transport, [
+    // docker method, but already on the latest version
+    { id: 'dns1', name: 'Falcon', version: TARGET, info: dockerInfo(), updateContainer: 'adguardhome' },
+    // adguard, webhook and null methods with an update available
+    { id: 'dns2', name: 'Heron', info: native() },
+    { id: 'dns3', name: 'Ibis', info: dockerInfo(), updateUrl: 'http://watchtower.example.test:8080/v1/update' },
+    { id: 'dns4', name: 'Jay', info: dockerInfo() },
+  ]);
+  try {
+    for (const t of [0, 30, 6 * 60]) {
+      atMin(h, t);
+      await h.updater.refreshImages();
+    }
+    assert.deepEqual(d.calls, [], 'no Docker I/O');
+    assert.equal(changes.n, 0);
+    for (const id of ['dns1', 'dns2', 'dns3', 'dns4']) assert.equal(h.serverState(id).image, undefined, `${id}.image`);
+    await assertReadiness(h, 'dns1', 'current');
+    await assertReadiness(h, 'dns2', 'ready');
+    await assertReadiness(h, 'dns3', 'ready');
+    await assertReadiness(h, 'dns4', 'unmanaged');
+  } finally {
+    await h.app.close();
+  }
+});
+
+test('AC-2 (D-1): a refreshImages call while one is running returns at once and causes no second lookup; the next call after it works again', async () => {
+  const d = imageDocker(RUNNING_DIGEST);
+  const gate = deferred<void>();
+  const hit = deferred<void>();
+  let lookups = 0;
+  const gated = async (req: DockerRequest): Promise<DockerResponse> => {
+    if (req.path.includes('/distribution/')) {
+      lookups++;
+      hit.resolve();
+      if (lookups === 1) await gate.promise;
+    }
+    return d.transport(req);
+  };
+  const { h, heron } = await imageWorld(gated);
+  try {
+    const first = h.updater.refreshImages();
+    await withinMs(hit.promise, 2000, 'the first lookup');
+    await withinMs(h.updater.refreshImages(), 1000, 'a refresh during a running refresh');
+    await withinMs(h.updater.refreshImages(), 1000, 'another refresh during a running refresh');
+    assert.equal(lookups, 1, 'no second lookup while the first runs');
+    assert.equal(heron.image, undefined, 'the first lookup has not finished yet');
+
+    gate.resolve();
+    await withinMs(first, 2000, 'the first refresh');
+    assert.equal(lookups, 1);
+    assert.deepEqual(heron.image, { newer: false });
+
+    d.registry[IMG_REF] = PUBLISHED_DIGEST;
+    atMin(h, 30);
+    await withinMs(h.updater.refreshImages(), 2000, 'a later refresh');
+    assert.equal(lookups, 2, 'a refresh after the first one finished looks up again');
+    assert.deepEqual(heron.image, { newer: true });
+  } finally {
+    gate.resolve();
+    await h.app.close();
+  }
+});
+
+for (const [label, setup, expected] of [
+  [
+    'the socket proxy denies the distribution endpoint (403)',
+    (d: ReturnType<typeof fakeDocker>) => {
+      d.registry[IMG_REF] = { status: 403, body: '<html><body><h1>403 Forbidden</h1>\nRequest forbidden by administrative rules.\n</body></html>\n' };
+      return d.transport;
+    },
+    /403|forbidden/i,
+  ],
+  [
+    'Docker is unreachable',
+    (d: ReturnType<typeof fakeDocker>) => {
+      d.state.unreachable = { code: 'ECONNREFUSED', message: 'connect ECONNREFUSED /var/run/docker.sock' };
+      return d.transport;
+    },
+    /ECONNREFUSED/,
+  ],
+  ['no Docker client is configured', () => undefined, /\S/],
+] as const) {
+  test(`AC-2 (D-1): refreshImages never throws when the lookup fails (${label}): it resolves and stores { newer: true, error }`, async () => {
+    const d = imageDocker(PUBLISHED_DIGEST);
+    const { h, changes, heron } = await imageWorld(setup(d));
+    try {
+      await assert.doesNotReject(withinMs(h.updater.refreshImages(), 2000, 'refreshImages'));
+      assert.equal(heron.image?.newer, true, JSON.stringify(heron.image));
+      assert.equal(typeof heron.image?.error, 'string');
+      assert.match(heron.image!.error!, expected);
+      await assertReadiness(h, 'dns2', 'ready', expected);
+      assert.equal(changes.n, 1);
+      assertNoPull(d);
+    } finally {
+      await h.app.close();
+    }
+  });
+}
+
+test('AC-2 (D-1): a lookup by checkImages() (version poll / update-check) starts the 30-minute window, also when it failed', async () => {
+  const d = imageDocker(RUNNING_DIGEST);
+  const { h, heron } = await imageWorld(d.transport);
+  try {
+    await h.updater.checkImages();
+    assert.equal(d.distributionCalls().length, 1);
+    atMin(h, 20);
+    assert.equal((await post(h, '/api/actions/update-check')).status, 200);
+    assert.equal(d.distributionCalls().length, 2, 'update-check looked up the image');
+
+    let calls = d.calls.length;
+    atMin(h, 49);
+    await h.updater.refreshImages();
+    assert.equal(d.calls.length, calls, 'the window counts from the update-check lookup at minute 20');
+    atMin(h, 50);
+    await h.updater.refreshImages();
+    assert.equal(d.distributionCalls().length, 3, 'looked up 30 minutes after the update-check lookup');
+
+    // A failed lookup by checkImages() starts the window too.
+    atMin(h, 60);
+    d.state.unreachable = { code: 'ECONNREFUSED', message: 'connect ECONNREFUSED /var/run/docker.sock' };
+    await h.updater.checkImages();
+    assert.match(String(heron.image?.error), /ECONNREFUSED/);
+    d.state.unreachable = undefined;
+    calls = d.calls.length;
+    atMin(h, 89);
+    await h.updater.refreshImages();
+    assert.equal(d.calls.length, calls, 'no retry within 30 minutes of the failed checkImages() lookup');
+    atMin(h, 90);
+    await h.updater.refreshImages();
+    assert.equal(d.distributionCalls().length, 4);
+    assert.deepEqual(heron.image, { newer: false });
   } finally {
     await h.app.close();
   }
