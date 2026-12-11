@@ -79,6 +79,8 @@ test('Poller clears stale version info and re-checks version.json when running v
     dnsProbeDomain: 'example.com',
     dnsProbeInterval: 60,
     origin: 'auto',
+    // #47: AppConfig.updateCheckUrl (release channel); never requested by this test.
+    updateCheckUrl: 'http://127.0.0.1:9/release/version.json',
     servers: [{ id: 'dns1', name: 'DNS1', url: `http://127.0.0.1:${port}`, color: '#fff' }],
   };
 

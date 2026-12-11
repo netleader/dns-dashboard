@@ -473,3 +473,82 @@ for (const value of ['abc', '1.5', 'Infinity', '0', '-3', '366']) {
     assertNamesRange(message, 1, 365);
   });
 }
+
+// ---------------------------------------------------------------- #47 AC-1 (update webhook and release channel)
+// Interface: ServerConfig.updateUrl?: string, ServerConfig.updateToken?: string (keys absent when unset, so the
+// deepEqual in the first AC-1 test above stays valid), AppConfig.updateCheckUrl: string.
+
+const UPDATE_HOOK = 'http://watchtower:8080/v1/update';
+const UPDATE_TOKEN = 'tok-update-Vb83qZ';
+const DEFAULT_UPDATE_CHECK_URL = 'https://static.adtidy.org/adguardhome/release/version.json';
+const TWO_SERVERS: Env = { DNS1_URL: 'http://192.168.1.2', DNS2_URL: 'http://192.168.1.3' };
+
+test('AC-1: DNS2_UPDATE_URL and DNS2_UPDATE_TOKEN set updateUrl and updateToken of that server only', () => {
+  const cfg = load({ ...TWO_SERVERS, DNS2_UPDATE_URL: UPDATE_HOOK, DNS2_UPDATE_TOKEN: UPDATE_TOKEN });
+  assert.equal(cfg.servers[1].updateUrl, UPDATE_HOOK);
+  assert.equal(cfg.servers[1].updateToken, UPDATE_TOKEN);
+  assert.equal(cfg.servers[0].updateUrl, undefined);
+  assert.equal(cfg.servers[0].updateToken, undefined);
+});
+
+test('AC-1: DNS1_UPDATE_URL works without a token', () => {
+  const cfg = load({ ...TWO_SERVERS, DNS1_UPDATE_URL: 'https://hooks.example.com/adguard/update' });
+  assert.equal(cfg.servers[0].updateUrl, 'https://hooks.example.com/adguard/update');
+  assert.equal(cfg.servers[0].updateToken, undefined);
+  assert.equal(cfg.servers[1].updateUrl, undefined);
+});
+
+test('AC-1: DNS{n}_UPDATE_URL_FILE and DNS{n}_UPDATE_TOKEN_FILE are read and trimmed', () => {
+  const cfg = load({
+    ...TWO_SERVERS,
+    DNS2_UPDATE_URL_FILE: tempFile('http://watchtower.example.com:8080/v1/update\n'),
+    DNS2_UPDATE_TOKEN_FILE: tempFile('tok-from-file-Jx7\n'),
+  });
+  assert.equal(cfg.servers[1].updateUrl, 'http://watchtower.example.com:8080/v1/update');
+  assert.equal(cfg.servers[1].updateToken, 'tok-from-file-Jx7');
+});
+
+for (const value of ['not-a-url', 'ftp://192.0.2.9/v1/update', 'file:///etc/passwd']) {
+  test(`AC-1: DNS2_UPDATE_URL=${value} is a startup error naming DNS2_UPDATE_URL and not containing the token`, () => {
+    // Control: the same env with a valid URL loads.
+    assert.equal(load({ ...TWO_SERVERS, DNS2_UPDATE_URL: UPDATE_HOOK, DNS2_UPDATE_TOKEN: UPDATE_TOKEN }).servers.length, 2);
+    assertConfigError({ ...TWO_SERVERS, DNS2_UPDATE_URL: value, DNS2_UPDATE_TOKEN: UPDATE_TOKEN }, ['DNS2_UPDATE_URL'], [UPDATE_TOKEN]);
+  });
+}
+
+test('AC-1: DNS1_UPDATE_TOKEN without DNS1_UPDATE_URL is a startup error naming the variable, never the token', () => {
+  // Control: with the URL the token is accepted.
+  assert.equal(load({ ...MINIMAL, DNS1_UPDATE_URL: UPDATE_HOOK, DNS1_UPDATE_TOKEN: UPDATE_TOKEN }).servers[0].updateToken, UPDATE_TOKEN);
+  assertConfigError({ ...MINIMAL, DNS1_UPDATE_TOKEN: UPDATE_TOKEN }, ['DNS1_UPDATE_TOKEN'], [UPDATE_TOKEN]);
+  assertConfigError({ ...MINIMAL, DNS1_UPDATE_TOKEN_FILE: tempFile('tok-file-Pp41\n') }, ['DNS1_UPDATE_TOKEN'], ['tok-file-Pp41']);
+});
+
+test('AC-1: DNS2_UPDATE_TOKEN without DNS2_UPDATE_URL is an error for that server (DNS1 has a URL)', () => {
+  assertConfigError(
+    { ...TWO_SERVERS, DNS1_UPDATE_URL: UPDATE_HOOK, DNS2_UPDATE_TOKEN: 'tok-second-Ty6' },
+    ['DNS2_UPDATE_TOKEN'],
+    ['tok-second-Ty6'],
+  );
+});
+
+test('AC-1: UPDATE_CHECK_URL unset or empty means the AdGuard release channel', () => {
+  assert.equal(load(MINIMAL).updateCheckUrl, DEFAULT_UPDATE_CHECK_URL);
+  assert.equal(load({ ...MINIMAL, UPDATE_CHECK_URL: '' }).updateCheckUrl, DEFAULT_UPDATE_CHECK_URL);
+});
+
+test('AC-1: UPDATE_CHECK_URL (and UPDATE_CHECK_URL_FILE) override the release channel URL', () => {
+  assert.equal(
+    load({ ...MINIMAL, UPDATE_CHECK_URL: 'http://localhost:8091/release/version.json' }).updateCheckUrl,
+    'http://localhost:8091/release/version.json',
+  );
+  assert.equal(
+    load({ ...MINIMAL, UPDATE_CHECK_URL_FILE: tempFile('https://mirror.example.com/adguard/version.json\n') }).updateCheckUrl,
+    'https://mirror.example.com/adguard/version.json',
+  );
+});
+
+for (const value of ['not-a-url', 'ftp://static.example.com/version.json']) {
+  test(`AC-1: UPDATE_CHECK_URL=${value} is a startup error naming UPDATE_CHECK_URL`, () => {
+    assertConfigError({ ...MINIMAL, UPDATE_CHECK_URL: value }, ['UPDATE_CHECK_URL']);
+  });
+}
