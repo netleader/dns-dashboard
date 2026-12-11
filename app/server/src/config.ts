@@ -10,6 +10,10 @@ export interface ServerConfig {
   color: string;
   /** Address used for the port-53 probe; defaults to the URL's host. */
   dnsAddress?: string;
+  /** Webhook that updates this server (e.g. Watchtower's HTTP API); POSTed to by the update action. */
+  updateUrl?: string;
+  /** Sent as `Authorization: Bearer <token>` to updateUrl. A secret: never log it or send it to the browser. */
+  updateToken?: string;
 }
 
 export interface SyncConfig {
@@ -30,6 +34,8 @@ export interface AppConfig {
   dnsProbeDomain: string;
   /** Seconds between port-53 probes. Every probe is a real query and shows up in AdGuard's log. */
   dnsProbeInterval: number;
+  /** Release channel (JSON with a `version`) for servers without a working built-in update check. */
+  updateCheckUrl: string;
   dataDir: string;
   port: number;
   /** Optional built-in sign-in (session cookie; Basic Auth stays accepted for API clients). */
@@ -40,6 +46,7 @@ export interface AppConfig {
 }
 
 export const DEFAULT_SESSION_DAYS = 30;
+export const DEFAULT_UPDATE_CHECK_URL = 'https://static.adtidy.org/adguardhome/release/version.json';
 const DEFAULT_COLORS = ['#199e70', '#9085e9', '#e66767', '#c98500'];
 const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'];
 
@@ -142,8 +149,23 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     const name = str(`DNS${n}_NAME`) ?? `DNS${n}`;
     const color = str(`DNS${n}_COLOR`) ?? DEFAULT_COLORS[(n - 1) % DEFAULT_COLORS.length];
     const dnsAddress = str(`DNS${n}_DNS_ADDRESS`);
+    const updateUrl = url(`DNS${n}_UPDATE_URL`);
+    const updateToken = str(`DNS${n}_UPDATE_TOKEN`);
+    if (updateToken !== undefined && !isSet(`DNS${n}_UPDATE_URL`)) {
+      errors.push(`DNS${n}_UPDATE_TOKEN requires DNS${n}_UPDATE_URL`);
+    }
     if (u === undefined || errors.length > before) continue;
-    servers.push({ id: `dns${n}`, name, url: u, username, password, color, dnsAddress });
+    servers.push({
+      id: `dns${n}`,
+      name,
+      url: u,
+      username,
+      password,
+      color,
+      dnsAddress,
+      ...(updateUrl !== undefined ? { updateUrl } : {}),
+      ...(updateToken !== undefined ? { updateToken } : {}),
+    });
   }
 
   let sync: SyncConfig | undefined;
@@ -181,6 +203,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     else errors.push(`LOG_LEVEL: invalid value ${shown(levelRaw)}, expected one of: ${LOG_LEVELS.join(', ')}`);
   }
 
+  const updateCheckUrl = url('UPDATE_CHECK_URL') ?? DEFAULT_UPDATE_CHECK_URL;
   const dnsProbeDomain = str('DNS_PROBE_DOMAIN') ?? 'example.com';
   const dataDir = str('DATA_DIR') ?? './.data';
 
@@ -196,6 +219,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     historyHourlyDays,
     dnsProbeDomain,
     dnsProbeInterval,
+    updateCheckUrl,
     dataDir,
     port,
     auth,

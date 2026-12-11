@@ -85,16 +85,27 @@ export function compareVersions(a: string, b: string): number | null {
   return pa.length - pb.length;
 }
 
-/** AdGuard reports new_version even when it equals (or trails) the running one. */
-export function updateAvailable(s: ServerState): string | null {
+/**
+ * AdGuard reports new_version even when it equals (or trails) the running one. For servers without a working
+ * built-in check (disabled, e.g. the Docker image, or no new_version) the release channel's version is the candidate.
+ */
+export function updateAvailable(s: ServerState, latestRelease?: string): string | null {
   const v = s.version;
   const current = s.status?.version;
-  if (!v || v.disabled || !v.new_version || !current) return null;
-  const cmp = compareVersions(v.new_version, current);
-  return cmp !== null && cmp > 0 ? v.new_version : null;
+  if (!current) return null;
+  const candidate = !v || v.disabled || !v.new_version ? latestRelease : v.new_version;
+  if (!candidate) return null;
+  const cmp = compareVersions(candidate, current);
+  return cmp !== null && cmp > 0 ? candidate : null;
 }
 
-export function computeAlerts(servers: ServerState[], sync: SyncState, drift: DriftReport, now = Date.now()): Alert[] {
+export function computeAlerts(
+  servers: ServerState[],
+  sync: SyncState,
+  drift: DriftReport,
+  now = Date.now(),
+  latestRelease?: string,
+): Alert[] {
   const alerts: Alert[] = [];
   for (const s of servers) {
     const id = s.cfg.id;
@@ -113,7 +124,7 @@ export function computeAlerts(servers: ServerState[], sync: SyncState, drift: Dr
     if (s.status && !s.status.running) add({ level: 'critical', code: 'not_running' }, 'running');
     const avgMs = (s.stats?.avg_processing_time ?? 0) * 1000;
     if (avgMs > SLOW_PROCESSING_MS) add({ level: 'warning', code: 'slow_processing', params: { ms: Math.round(avgMs) } }, 'processing');
-    const newVersion = updateAvailable(s);
+    const newVersion = updateAvailable(s, latestRelease);
     if (newVersion) add({ level: 'info', code: 'update', params: { version: newVersion } }, 'update');
     const interval = s.filtering?.interval ?? 0;
     const stale = [...(s.filtering?.filters ?? []), ...(s.filtering?.whitelist_filters ?? [])].filter(

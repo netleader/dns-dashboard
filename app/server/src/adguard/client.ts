@@ -99,6 +99,11 @@ export class AdGuardClient {
     return this.call<AgVersionInfo>('/version.json', { method: 'POST', body: { recheck_now: recheck }, timeoutMs: 20000 });
   }
 
+  /** Starts AdGuard Home's self-update (native installs): downloads the new binary and restarts. */
+  beginUpdate() {
+    return this.call<string>('/update', { method: 'POST', timeoutMs: 30000 });
+  }
+
   safebrowsing() {
     return this.call<{ enabled: boolean }>('/safebrowsing/status');
   }

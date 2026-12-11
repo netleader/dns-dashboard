@@ -39,6 +39,18 @@ export interface ServerState {
   access?: AgAccessList;
   configAt?: number;
   version?: AgVersionInfo;
+  /** Progress of an update started from the dashboard; kept in memory until the next update starts. */
+  update?: UpdateState;
+}
+
+export interface UpdateState {
+  state: 'running' | 'done' | 'failed';
+  method: 'adguard' | 'webhook';
+  from: string;
+  to: string;
+  startedAt: number;
+  finishedAt?: number;
+  error?: string;
 }
 
 export interface SyncState {
@@ -72,6 +84,8 @@ export class Poller extends EventEmitter<{ update: []; stats: [serverId: string,
   private readonly syncClient?: SyncClient;
   private timers: NodeJS.Timeout[] = [];
   readonly config: AppConfig;
+  /** Latest version of the release channel (undefined while unknown or unreachable). */
+  latestRelease?: string;
   private readonly meta?: MetaStore;
 
   constructor(config: AppConfig, meta?: MetaStore) {
@@ -227,8 +241,18 @@ export class Poller extends EventEmitter<{ update: []; stats: [serverId: string,
   }
 
   private async pollVersions() {
-    const results = await Promise.all(this.servers.map((s) => this.pollVersion(s)));
-    if (results.some(Boolean)) this.emit('update');
+    const [results, release] = await Promise.all([Promise.all(this.servers.map((s) => this.pollVersion(s))), this.pollRelease()]);
+    if (results.some(Boolean) || release) this.emit('update');
+  }
+
+  /** Fetches the release channel; keeps the last known version when that fails. */
+  async pollRelease(): Promise<boolean> {
+    try {
+      this.latestRelease = await fetchLatestRelease(this.config.updateCheckUrl);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private async pollSync() {
@@ -281,6 +305,15 @@ export class Poller extends EventEmitter<{ update: []; stats: [serverId: string,
     if (fromSync) return fromSync;
     return this.servers[0].cfg.id;
   }
+}
+
+/** Reads `version` from the release channel's JSON answer. */
+export async function fetchLatestRelease(url: string, fetchFn: typeof fetch = fetch): Promise<string> {
+  const res = await fetchFn(url, { signal: AbortSignal.timeout(15_000) });
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  const body = (await res.json()) as { version?: unknown };
+  if (typeof body?.version !== 'string' || !body.version) throw new Error('No version in the release channel answer');
+  return body.version;
 }
 
 export function resolveLoopback(url: string, syncUrl: string): string {
