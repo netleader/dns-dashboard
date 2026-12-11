@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import Fastify from 'fastify';
-import { type AppConfig, DEFAULT_SESSION_DAYS, loadConfig } from './config.ts';
+import { type AppConfig, DEFAULT_DOCKER_HOST, DEFAULT_SESSION_DAYS, loadConfig } from './config.ts';
+import { DockerClient } from './docker.ts';
 import { History } from './db/history.ts';
 import { Ingestor } from './db/ingest.ts';
 import { StatsQueries } from './db/queries.ts';
@@ -29,7 +30,9 @@ const stats = new StatsQueries(history);
 const poller = new Poller(config, history);
 const builder = new OverviewBuilder(poller, stats);
 const ingestor = new Ingestor(history, poller);
-const updater = new Updater(poller, { onChange: () => publish() });
+const dockerHost = config.dockerHost ?? DEFAULT_DOCKER_HOST;
+const docker = config.servers.some((s) => s.updateContainer) ? new DockerClient(dockerHost) : undefined;
+const updater = new Updater(poller, { onChange: () => publish(), docker });
 
 let overview: Overview = builder.build();
 const listeners = new Set<(o: Overview) => void>();
@@ -78,8 +81,16 @@ await registerApi(app, {
 registerStatic(app, process.env.WEB_DIST ?? fileURLToPath(new URL('../../web/dist', import.meta.url)));
 
 for (const s of config.servers) {
-  const method = s.updateUrl ? `webhook (${redactUrl(s.updateUrl)})` : 'adguard (if AdGuard Home supports it)';
+  const method = s.updateContainer
+    ? `docker (container ${s.updateContainer} via ${dockerHost})`
+    : s.updateUrl ? `webhook (${redactUrl(s.updateUrl)})` : 'adguard (if AdGuard Home supports it)';
   console.log(`${s.name}: update method ${method}`);
+}
+if (docker) {
+  docker.ping().then(
+    () => console.log(`Docker API reachable at ${dockerHost}`),
+    (err: unknown) => console.warn(`Docker API not reachable (updates through Docker will fail): ${errorMessage(err)}`),
+  );
 }
 poller.start();
 ingestor.start();

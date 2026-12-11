@@ -14,6 +14,8 @@ export interface ServerConfig {
   updateUrl?: string;
   /** Sent as `Authorization: Bearer <token>` to updateUrl. A secret: never log it or send it to the browser. */
   updateToken?: string;
+  /** Name of the AdGuard Home container, updated through the Docker Engine API (see AppConfig.dockerHost). */
+  updateContainer?: string;
 }
 
 export interface SyncConfig {
@@ -43,8 +45,11 @@ export interface AppConfig {
   /** Lifetime of a sign-in session in days; loadConfig always sets it, DEFAULT_SESSION_DAYS applies if absent. */
   sessionDays?: number;
   logLevel: string;
+  /** Docker Engine API: `unix:///path` or `tcp://host:port` (plain HTTP, for a socket proxy). loadConfig always sets it. */
+  dockerHost?: string;
 }
 
+export const DEFAULT_DOCKER_HOST = 'unix:///var/run/docker.sock';
 export const DEFAULT_SESSION_DAYS = 30;
 export const DEFAULT_UPDATE_CHECK_URL = 'https://static.adtidy.org/adguardhome/release/version.json';
 const DEFAULT_COLORS = ['#199e70', '#9085e9', '#e66767', '#c98500'];
@@ -154,6 +159,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     if (updateToken !== undefined && !isSet(`DNS${n}_UPDATE_URL`)) {
       errors.push(`DNS${n}_UPDATE_TOKEN requires DNS${n}_UPDATE_URL`);
     }
+    const updateContainer = str(`DNS${n}_UPDATE_CONTAINER`);
+    if (updateContainer !== undefined && isSet(`DNS${n}_UPDATE_URL`)) {
+      errors.push(`DNS${n}_UPDATE_CONTAINER and DNS${n}_UPDATE_URL are both set; use only one update method`);
+    }
     if (u === undefined || errors.length > before) continue;
     servers.push({
       id: `dns${n}`,
@@ -165,6 +174,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       dnsAddress,
       ...(updateUrl !== undefined ? { updateUrl } : {}),
       ...(updateToken !== undefined ? { updateToken } : {}),
+      ...(updateContainer !== undefined ? { updateContainer } : {}),
     });
   }
 
@@ -203,6 +213,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     else errors.push(`LOG_LEVEL: invalid value ${shown(levelRaw)}, expected one of: ${LOG_LEVELS.join(', ')}`);
   }
 
+  let dockerHost = DEFAULT_DOCKER_HOST;
+  const dockerRaw = read('DOCKER_HOST');
+  if (dockerRaw) {
+    const v = dockerRaw.value;
+    const unixOk = /^unix:\/\/\/.+/.test(v);
+    const tcp = /^tcp:\/\/([^/:\s]+|\[[0-9a-fA-F:.]+\]):(\d{1,5})$/.exec(v);
+    const tcpOk = tcp !== null && Number(tcp[2]) >= 1 && Number(tcp[2]) <= 65535;
+    if (unixOk || tcpOk) dockerHost = v;
+    else errors.push(`DOCKER_HOST: invalid value ${shown(dockerRaw)}, expected unix:///path or tcp://host:port`);
+  }
+
   const updateCheckUrl = url('UPDATE_CHECK_URL') ?? DEFAULT_UPDATE_CHECK_URL;
   const dnsProbeDomain = str('DNS_PROBE_DOMAIN') ?? 'example.com';
   const dataDir = str('DATA_DIR') ?? './.data';
@@ -225,5 +246,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     auth,
     sessionDays,
     logLevel,
+    dockerHost,
   };
 }
