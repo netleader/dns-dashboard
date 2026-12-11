@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, test } from 'node:test';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { registerHealth } from '../src/health.ts';
 import { registerSecurity } from '../src/security.ts';
@@ -7,12 +10,21 @@ import { registerSecurity } from '../src/security.ts';
 type Auth = { username: string; password: string };
 
 const AUTH: Auth = { username: 'dash-admin', password: 'pw-http-Xy7' };
-const WWW_AUTHENTICATE = 'Basic realm="DNS Dashboard", charset="UTF-8"';
+
+// Ticket #46 replaced the Basic challenge: unauthenticated /api/* requests get 401 without WWW-Authenticate, and
+// the static frontend (/) is public. Those parts are covered by auth.test.ts; this file keeps the checks that
+// are still valid.
+const dirs: string[] = [];
+after(() => {
+  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+});
 
 /** Bare Fastify app with security + health and dummy routes standing in for the real ones. */
 async function buildApp(opts: { auth?: Auth; version?: string } = {}): Promise<FastifyInstance> {
   const app = Fastify();
-  registerSecurity(app, { auth: opts.auth });
+  const dataDir = mkdtempSync(join(tmpdir(), 'dns-dashboard-http-test-'));
+  dirs.push(dataDir);
+  await registerSecurity(app, { auth: opts.auth, dataDir, sessionDays: 30 });
   registerHealth(app, { version: opts.version ?? '1.0.0' });
   app.get('/', async (_req, reply) => reply.type('text/html').send('<!doctype html><title>page</title>'));
   app.get('/api/overview', async () => ({ overview: true }));
@@ -63,19 +75,16 @@ test('AC-14: /healthz is served without auth configured, too', async () => {
 
 // ---------------------------------------------------------------- AC-15
 
-for (const url of ['/', '/api/overview']) {
-  test(`AC-15: GET ${url} without credentials returns 401 with the Basic challenge`, async () => {
-    const app = await buildApp({ auth: AUTH });
-    try {
-      const res = await app.inject({ method: 'GET', url });
-      assert.equal(res.statusCode, 401);
-      assert.equal(res.headers['www-authenticate'], WWW_AUTHENTICATE);
-      assert.ok(!res.body.includes('overview') && !res.body.includes('page'), 'route must not run');
-    } finally {
-      await app.close();
-    }
-  });
-}
+test('AC-15: GET /api/overview without credentials returns 401', async () => {
+  const app = await buildApp({ auth: AUTH });
+  try {
+    const res = await app.inject({ method: 'GET', url: '/api/overview' });
+    assert.equal(res.statusCode, 401);
+    assert.ok(!res.body.includes('overview'), 'route must not run');
+  } finally {
+    await app.close();
+  }
+});
 
 const WRONG_AUTH_HEADERS: Array<[string, string]> = [
   ['wrong password', basic(AUTH.username, 'pw-http-Xy8')],
@@ -95,7 +104,6 @@ for (const [label, header] of WRONG_AUTH_HEADERS) {
     try {
       const res = await app.inject({ method: 'GET', url: '/api/overview', headers: { authorization: header } });
       assert.equal(res.statusCode, 401);
-      assert.equal(res.headers['www-authenticate'], WWW_AUTHENTICATE);
     } finally {
       await app.close();
     }
@@ -107,7 +115,7 @@ test('AC-15: POST /api/actions/cache-clear without credentials returns 401', asy
   try {
     const res = await app.inject({ method: 'POST', url: '/api/actions/cache-clear' });
     assert.equal(res.statusCode, 401);
-    assert.equal(res.headers['www-authenticate'], WWW_AUTHENTICATE);
+    assert.ok(!res.body.includes('cache-clear'), 'route must not run');
   } finally {
     await app.close();
   }

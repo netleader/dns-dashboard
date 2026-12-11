@@ -42,6 +42,8 @@ function fakeBackend(initial: Rewrite[]) {
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     const path = url.replace(/^https?:\/\/[^/]+/, '').replace(/^\/+/, '').split('?')[0];
+    // Ticket #46: the app asks GET api/auth/session first; "no auth configured" lets the dashboard render.
+    if (/(^|\/)api\/auth\/session$/.test(path)) return json({ authRequired: false, authenticated: false, username: null });
     if (path !== 'api/settings/rewrites') return new Promise<Response>(() => undefined);
     const method = (init?.method ?? 'GET').toUpperCase();
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;

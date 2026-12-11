@@ -42,6 +42,10 @@ function backend(putAnswer: () => Response) {
   const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     const method = (init?.method ?? 'GET').toUpperCase();
+    // Ticket #46: the app asks GET api/auth/session first; "no auth configured" lets the dashboard render.
+    if (/(^|\/)api\/auth\/session(\?|$)/.test(url)) {
+      return Promise.resolve(json({ authRequired: false, authenticated: false, username: null }));
+    }
     if (url.includes('api/settings/general')) {
       if (method === 'GET') return Promise.resolve(json(GENERAL));
       if (method === 'PUT') {
@@ -83,6 +87,7 @@ test('AC-4: the General tab sends a PUT with only the toggled flag and shows a s
   const { puts } = backend(() => json({ results: [{ server: 'dns1', name: 'DNS1', ok: true }], synced: true, syncError: null }));
   window.location.hash = '#/settings?tab=general';
   render(<App />);
+  await screen.findByRole('navigation'); // dashboard rendered once the session check answered
 
   const tab = screen.getByRole('tab', { name: 'General' });
   expect(tab.getAttribute('aria-selected')).toBe('true');

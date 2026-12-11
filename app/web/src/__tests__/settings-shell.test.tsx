@@ -12,10 +12,25 @@ class FakeEventSource {
   close() {}
 }
 
+// Ticket #46: the app asks GET api/auth/session first; "no auth configured" lets the dashboard render.
+const NO_AUTH = { authRequired: false, authenticated: false, username: null };
+const isSession = (url: string) => /(^|\/)api\/auth\/session(\?|$)/.test(url);
+
 beforeEach(() => {
   vi.stubGlobal('EventSource', FakeEventSource);
-  // No backend in tests: every request stays pending, so pages render their loading state.
-  vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(() => undefined)));
+  // No backend in tests: apart from the session check every request stays pending, so pages render their loading state.
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (isSession(url)) {
+        return Promise.resolve(
+          new Response(JSON.stringify(NO_AUTH), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+        );
+      }
+      return new Promise<Response>(() => undefined);
+    }),
+  );
 });
 
 afterEach(() => {
@@ -28,11 +43,11 @@ function navLinks() {
   return within(screen.getByRole('navigation')).getAllByRole('link');
 }
 
-test('AC-6: opening #settings activates the "Settings" navigation entry', () => {
+test('AC-6: opening #settings activates the "Settings" navigation entry', async () => {
   window.location.hash = '#settings';
   render(<App />);
 
-  const settings = within(screen.getByRole('navigation')).getByRole('link', { name: 'Settings' });
+  const settings = within(await screen.findByRole('navigation')).getByRole('link', { name: 'Settings' });
   expect(settings.getAttribute('href')).toBe('#/settings');
   expect(settings.getAttribute('aria-current')).toBe('page');
 
@@ -41,9 +56,10 @@ test('AC-6: opening #settings activates the "Settings" navigation entry', () => 
   expect(active).toEqual([settings]);
 });
 
-test('AC-6: the Settings page shows a tab bar', () => {
+test('AC-6: the Settings page shows a tab bar', async () => {
   window.location.hash = '#settings';
   render(<App />);
+  await screen.findByRole('navigation'); // dashboard rendered once the session check answered
 
   const main = screen.getByRole('main');
   const tablists = within(main).getAllByRole('tablist');
@@ -52,11 +68,11 @@ test('AC-6: the Settings page shows a tab bar', () => {
   for (const tab of within(tablists[0]).queryAllByRole('tab')) expect(tab.textContent?.trim()).not.toBe('');
 });
 
-test('AC-6: on another page the Settings entry is present but not active and no settings tab bar is shown', () => {
+test('AC-6: on another page the Settings entry is present but not active and no settings tab bar is shown', async () => {
   window.location.hash = '#/overview';
   render(<App />);
 
-  const nav = within(screen.getByRole('navigation'));
+  const nav = within(await screen.findByRole('navigation'));
   const settings = nav.getByRole('link', { name: 'Settings' });
   expect(settings.getAttribute('aria-current')).toBeNull();
   expect(nav.getByRole('link', { name: 'Overview' }).getAttribute('aria-current')).toBe('page');
