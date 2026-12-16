@@ -154,7 +154,7 @@ export async function buildApp(opts: BuildAppOptions): Promise<BuiltApp> {
     };
     const updater = new Updater(poller, { onChange, docker });
     const rollout = new Rollout(poller, updater, { onChange });
-    const builder = new OverviewBuilder(poller, stats, rollout);
+    const builder = new OverviewBuilder(poller, stats, rollout, version);
     const g: Graph = { config: cfg, poller, ingestor, updater, rollout, builder, docker };
     poller.imageCheck = () => updater.checkImages();
     poller.on('stats', (id, s) => {

@@ -616,9 +616,10 @@ test('Sync connection test uses stored password unless removed or replaced', asy
   expect(tests[2]).toEqual({ kind: 'sync', url: 'http://192.0.2.30:8080', username: 'syncer', password: 'pw-new-sync' });
 });
 
-test('Sync summary shows live status from overview', async () => {
+test('Sync summary shows live status from overview and header shows app version', async () => {
   FakeEventSource.nextOverview = {
     updatedAt: Date.now(),
+    version: '2.2.0',
     originId: 'dns1',
     servers: [],
     rolloutOffer: null,
@@ -632,5 +633,6 @@ test('Sync summary shows live status from overview', async () => {
   await openTab();
 
   await waitFor(() => expect(document.body.textContent).toContain('Connected'));
+  expect(document.body.textContent).toContain('v2.2.0');
   expect(screen.queryByRole('form', { name: /sync/i })).toBeNull();
 });

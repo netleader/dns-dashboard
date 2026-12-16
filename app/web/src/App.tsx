@@ -49,6 +49,11 @@ function Dashboard({ onSignedOut }: { onSignedOut?: () => void }) {
               <div className="flex items-center gap-1.5 text-[11px] text-ink-3">
                 <span className={cx('size-1.5 rounded-full', live ? 'bg-good' : 'bg-ink-3')} />
                 {live ? t('app.live') : t('app.connecting')}
+                {overview?.version && (
+                  <span className="tnum" title={overview.version}>
+                    · {overview.version.startsWith('v') ? overview.version : `v${overview.version}`}
+                  </span>
+                )}
               </div>
             </div>
           </div>
