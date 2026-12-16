@@ -16,7 +16,7 @@ import { hashedAccount } from './password.ts';
 import { redactQuery, redactUrl } from './redact.ts';
 import { Rollout } from './rollout.ts';
 import { registerApi } from './routes/api.ts';
-import { type ConfigSource, registerConfigRoutes } from './routes/config.ts';
+import { registerConfigRoutes } from './routes/config.ts';
 import { registerSetupRoutes } from './routes/setup.ts';
 import { type SignInSettings, registerSecurity } from './security.ts';
 import { registerStatic } from './static.ts';
@@ -104,7 +104,6 @@ export async function buildApp(opts: BuildAppOptions): Promise<BuiltApp> {
   const storeFile = join(dataDir, 'config.db');
   const storeExisted = existsSync(storeFile);
   const store = new ConfigStore(dataDir);
-  const source: ConfigSource = 'store';
   let config: AppConfig;
   /** What the configuration page shows and patches: the stored document (advanced options only when set). */
   let shown: StoredConfig;
@@ -259,9 +258,7 @@ export async function buildApp(opts: BuildAppOptions): Promise<BuiltApp> {
   };
 
   registerConfigRoutes(app, {
-    current: () => {
-      return { source, config: shown };
-    },
+    current: () => shown,
     busy: () =>
       graph.rollout.running || graph.poller.servers.some((s) => s.update?.state === 'running')
         ? 'An update or rollout is running; try again when it has finished'

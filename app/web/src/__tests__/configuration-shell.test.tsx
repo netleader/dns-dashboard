@@ -80,3 +80,71 @@ test('AC-11: on another page the Configuration entry is present but not active',
   expect(nav.getByRole('link', { name: 'Configuration' }).getAttribute('aria-current')).toBeNull();
   expect(nav.getByRole('link', { name: 'Overview' }).getAttribute('aria-current')).toBe('page');
 });
+
+// ---------------------------------------------------------------- Ticket #71, AC-3
+// GET/PATCH api/config no longer carry a `source` field. The Configuration page loads such a response: the Servers
+// tab (default) lists the servers, the Advanced tab shows the stored values.
+
+const CONFIG_WITHOUT_SOURCE = {
+  servers: [
+    { id: 'dns1', name: 'Alpha', url: 'http://192.0.2.11', color: '#199e70', passwordSet: false, updateTokenSet: false },
+    { id: 'dns2', name: 'Beta', url: 'http://192.0.2.12', color: '#9085e9', passwordSet: true, updateTokenSet: false },
+  ],
+  sync: { url: 'http://192.0.2.30:8080', username: 'syncer', passwordSet: true },
+  origin: 'dns2',
+  pollInterval: 25,
+  sessionDays: 30,
+  authMode: 'none',
+  defaults: {
+    pollInterval: 10,
+    querylogPollInterval: 5,
+    historyRawDays: 7,
+    historyHourlyDays: 365,
+    dnsProbeDomain: 'example.com',
+    dnsProbeInterval: 60,
+    updateCheckUrl: 'https://static.adtidy.org/adguardhome/release/version.json',
+    dockerHost: 'unix:///var/run/docker.sock',
+    logLevel: 'warn',
+  },
+};
+
+function serveConfigWithoutSource() {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const ok = (body: unknown) =>
+        Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      if (isSession(url)) return ok(NO_AUTH);
+      if (/(^|\/)api\/config(\?|$)/.test(url)) return ok(CONFIG_WITHOUT_SOURCE);
+      return new Promise<Response>(() => undefined);
+    }),
+  );
+}
+
+test('AC-3: the Configuration page loads a config response without a source field', async () => {
+  expect(CONFIG_WITHOUT_SOURCE).not.toHaveProperty('source');
+  serveConfigWithoutSource();
+  window.location.hash = '#/configuration';
+  render(<App />);
+
+  const list = await screen.findByRole('list', { name: 'Servers' });
+  const items = within(list).getAllByRole('listitem');
+  expect(items).toHaveLength(2);
+  expect(items[0].textContent).toContain('Alpha');
+  expect(items[1].textContent).toContain('Beta');
+  const sync = screen.getByRole('form', { name: /sync/i });
+  expect((within(sync).getByLabelText(/^sync url/i) as HTMLInputElement).value).toBe('http://192.0.2.30:8080');
+  expect((within(sync).getByLabelText(/^origin/i) as HTMLSelectElement).value).toBe('dns2');
+});
+
+test('AC-3: the Advanced tab loads a config response without a source field', async () => {
+  serveConfigWithoutSource();
+  window.location.hash = '#/configuration?tab=advanced';
+  render(<App />);
+
+  const poll = await screen.findByRole('group', { name: /^poll interval/i });
+  const controls = poll.querySelectorAll<HTMLInputElement>('input, select');
+  expect(controls).toHaveLength(1);
+  expect(controls[0].value).toBe('25');
+});

@@ -28,7 +28,12 @@ const BASE_NAMES = [
   'LOG_LEVEL',
 ];
 
-export const LEGACY_ENV_NAMES: readonly string[] = BASE_NAMES.flatMap((name) => [name, `${name}_FILE`]);
+/** PORT and DATA_DIR stay valid (plain value only); their `_FILE` forms were accepted before 2.0 and are ignored now. */
+export const LEGACY_ENV_NAMES: readonly string[] = [
+  ...BASE_NAMES.flatMap((name) => [name, `${name}_FILE`]),
+  'PORT_FILE',
+  'DATA_DIR_FILE',
+];
 
 /** The names (never the values) of the old configuration variables that are set. */
 export function legacyEnvSet(env: NodeJS.ProcessEnv): string[] {
