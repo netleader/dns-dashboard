@@ -1,7 +1,8 @@
 import { chmodSync, closeSync, mkdirSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { ADVANCED_RANGES, type AdvancedKey, type AppConfig, LOG_LEVELS, isValidDockerHost } from './config.ts';
+import { ADVANCED_RANGES, AUTH_MODES, type AdvancedKey, type AppConfig, LOG_LEVELS, authModeOf, isValidDockerHost } from './config.ts';
+import { isPasswordHash } from './password.ts';
 
 /** Everything that is configurable at runtime; `dataDir` and `port` stay Docker/environment basics. */
 export type StoredConfig = Omit<AppConfig, 'dataDir' | 'port' | AdvancedKey> & Partial<Pick<AppConfig, AdvancedKey>>;
@@ -73,7 +74,7 @@ function isUrl(v: unknown, protocols: string[]): boolean {
  * Validates a whole configuration with the rules `loadConfig` applies to the environment. Reports every problem
  * with its field path. Messages never contain values of the configuration, so secrets cannot leak through them.
  */
-export function validateConfig(cfg: unknown): ConfigProblem[] {
+export function validateConfig(cfg: unknown, opts: { allowNoServers?: boolean } = {}): ConfigProblem[] {
   const errors: ConfigProblem[] = [];
   const err = (path: string, message: string) => errors.push({ path, message });
   if (!isObject(cfg)) return [{ path: '', message: 'The configuration must be an object' }];
@@ -113,8 +114,9 @@ export function validateConfig(cfg: unknown): ConfigProblem[] {
 
   // Servers: 1 to 4.
   let serverIds: string[] | undefined;
-  if (!Array.isArray(cfg.servers) || cfg.servers.length < 1 || cfg.servers.length > 4) {
-    err('servers', 'Between 1 and 4 servers are required');
+  const minServers = opts.allowNoServers ? 0 : 1;
+  if (!Array.isArray(cfg.servers) || cfg.servers.length < minServers || cfg.servers.length > 4) {
+    err('servers', `Between ${minServers} and 4 servers are required`);
   } else {
     serverIds = [];
     cfg.servers.forEach((s: unknown, i) => {
@@ -169,20 +171,33 @@ export function validateConfig(cfg: unknown): ConfigProblem[] {
     err('dockerHost', 'Must be unix:///path or tcp://host:port');
   }
 
+  const authMode = cfg.authMode;
+  if (authMode !== undefined && (typeof authMode !== 'string' || !(AUTH_MODES as readonly string[]).includes(authMode))) {
+    err('authMode', `Must be one of: ${AUTH_MODES.join(', ')}`);
+  }
+  const mode = authMode === undefined || (AUTH_MODES as readonly string[]).includes(authMode as string)
+    ? authModeOf({ authMode: authMode as AppConfig['authMode'], auth: cfg.auth as AppConfig['auth'], oidc: cfg.oidc as AppConfig['oidc'] })
+    : 'none';
+  const localOn = mode === 'local' || mode === 'local+oidc';
+  const oidcOn = mode === 'oidc' || mode === 'local+oidc';
+
   if (cfg.auth !== undefined && cfg.auth !== null) {
     if (!isObject(cfg.auth)) err('auth', 'Must be an object');
     else {
       if (!present(cfg.auth.username)) err('auth.username', 'A username is required');
-      if (!present(cfg.auth.password)) err('auth.password', 'A password is required');
+      if (!present(cfg.auth.password) && !present(cfg.auth.passwordHash)) err('auth.password', 'A password is required');
       text('auth.username', cfg.auth.username, false);
       text('auth.password', cfg.auth.password, false);
+      if (present(cfg.auth.passwordHash) && !isPasswordHash(cfg.auth.passwordHash)) err('auth.passwordHash', 'Must be a scrypt hash');
     }
+  } else if (localOn) {
+    err('auth', 'This sign-in mode needs a local account');
   }
 
   if (cfg.oidc !== undefined && cfg.oidc !== null) {
     const o = cfg.oidc;
     if (!isObject(o)) err('oidc', 'Must be an object');
-    else {
+    else if (oidcOn) {
       if (!isUrl(o.issuer, ['https:'])) err('oidc.issuer', 'Must be a valid https: URL');
       text('oidc.clientId', o.clientId, true);
       text('oidc.clientSecret', o.clientSecret, true);
@@ -191,10 +206,14 @@ export function validateConfig(cfg: unknown): ConfigProblem[] {
       if (!Array.isArray(o.scopes) || o.scopes.some((s) => typeof s !== 'string') || !o.scopes.includes('openid')) {
         err('oidc.scopes', 'Must be a list of scopes containing "openid"');
       }
-      if (o.allowedGroups !== undefined && (!Array.isArray(o.allowedGroups) || o.allowedGroups.some((g) => typeof g !== 'string'))) {
-        err('oidc.allowedGroups', 'Must be a list of group names');
+      if (o.allowedGroups !== undefined && o.allowedGroups !== null) {
+        const g = o.allowedGroups;
+        if (!Array.isArray(g) || g.some((x) => typeof x !== 'string')) err('oidc.allowedGroups', 'Must be a list of group names');
+        else if (g.length > 0 && g.every((x) => x.trim() === '')) err('oidc.allowedGroups', 'Needs at least one group name; leave it out to allow everyone');
       }
     }
+  } else if (oidcOn) {
+    err('oidc', 'This sign-in mode needs the OIDC settings');
   }
 
   return errors;

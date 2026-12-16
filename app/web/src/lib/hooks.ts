@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { type AuthMethods, type AuthSession, type Overview, getJson, onUnauthorized } from './api';
+import { type AuthMethods, type AuthSession, type Overview, getJson, isSetupGate, onUnauthorized } from './api';
 
 const SESSION_RETRY_MS = 5_000;
 const PASSWORD_ONLY: AuthMethods = { password: true, oidc: null };
@@ -10,6 +10,9 @@ const PASSWORD_ONLY: AuthMethods = { password: true, oidc: null };
  */
 export function useSession() {
   const [session, setSession] = useState<AuthSession | null>(null);
+  /** True while the server reports that the first-run setup is pending. */
+  const [setupRequired, setSetupRequired] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let closed = false;
@@ -17,10 +20,14 @@ export function useSession() {
     const load = () => {
       getJson<AuthSession>('api/auth/session')
         .then((s) => {
-          if (!closed) setSession(s);
+          if (closed) return;
+          setSetupRequired(false);
+          setSession(s);
         })
-        .catch(() => {
-          if (!closed) retry = setTimeout(load, SESSION_RETRY_MS);
+        .catch((err: unknown) => {
+          if (closed) return;
+          if (isSetupGate(err)) setSetupRequired(true);
+          else retry = setTimeout(load, SESSION_RETRY_MS);
         });
     };
     load();
@@ -30,7 +37,10 @@ export function useSession() {
       clearTimeout(retry);
       off();
     };
-  }, []);
+  }, [attempt]);
+
+  /** Asks the server for the session again (after the setup has finished). */
+  const reload = useCallback(() => setAttempt((n) => n + 1), []);
 
   // Keep the sign-in methods the server reported, so the sign-in page offers them again after signing out.
   const signedIn = useCallback(
@@ -41,7 +51,7 @@ export function useSession() {
     () => setSession((s) => ({ authRequired: true, authenticated: false, username: null, methods: s?.methods ?? PASSWORD_ONLY })),
     [],
   );
-  return { session, signedIn, signedOut };
+  return { session, setupRequired, reload, signedIn, signedOut };
 }
 
 /** Live overview via Server-Sent Events, falling back to polling when the stream drops. */

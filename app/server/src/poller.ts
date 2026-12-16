@@ -316,7 +316,7 @@ export class Poller extends EventEmitter<{ update: []; stats: [serverId: string,
     // Sync running next to the origin often addresses it as localhost; serverIdFor maps that to the sync host.
     const fromSync = this.serverIdFor(this.sync.status?.origin?.url);
     if (fromSync) return fromSync;
-    return this.servers[0].cfg.id;
+    return this.servers[0]?.cfg.id ?? '';
   }
 }
 

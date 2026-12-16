@@ -16,7 +16,7 @@ const { app, port, version } = built;
 await app.listen({ host: '0.0.0.0', port });
 const config = built.config();
 console.log(
-  `DNS Dashboard ${version} listening on :${port} – servers: ${config.servers.map((s) => `${s.name} (${redactUrl(s.url)})`).join(', ')}` +
+  `DNS Dashboard ${version} listening on :${port} – servers: ${config.servers.length > 0 ? config.servers.map((s) => `${s.name} (${redactUrl(s.url)})`).join(', ') : 'none yet'}` +
     (config.sync ? `, sync: ${redactUrl(config.sync.url)}` : ''),
 );
 
