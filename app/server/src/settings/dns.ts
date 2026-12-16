@@ -145,10 +145,13 @@ function sendError(reply: FastifyReply, err: unknown) {
  */
 export function registerDnsSettings(
   app: FastifyInstance,
-  poller: Poller,
+  getPoller: () => Poller,
   settingsWrite: (reply: FastifyReply, write: SettingsWrite) => Promise<FastifyReply>,
 ) {
-  const origin = () => poller.server(poller.originId())!;
+  const origin = () => {
+    const poller = getPoller();
+    return poller.server(poller.originId())!;
+  };
 
   app.get('/api/settings/dns', async (_req, reply) => {
     try {

@@ -91,6 +91,7 @@ export class Poller extends EventEmitter<{ update: []; stats: [serverId: string,
   readonly sync: SyncState;
   private readonly syncClient?: SyncClient;
   private timers: NodeJS.Timeout[] = [];
+  private stopped = false;
   readonly config: AppConfig;
   /** Latest version of the release channel (undefined while unknown or unreachable). */
   latestRelease?: string;
@@ -123,6 +124,7 @@ export class Poller extends EventEmitter<{ update: []; stats: [serverId: string,
   }
 
   stop() {
+    this.stopped = true;
     this.timers.forEach(clearTimeout);
   }
 
@@ -134,7 +136,7 @@ export class Poller extends EventEmitter<{ update: []; stats: [serverId: string,
       } catch (err) {
         console.error('poll failed:', errorMessage(err));
       }
-      this.timers.push(setTimeout(run, intervalMs));
+      if (!this.stopped) this.timers.push(setTimeout(run, intervalMs));
     };
     void run();
   }
@@ -296,7 +298,7 @@ export class Poller extends EventEmitter<{ update: []; stats: [serverId: string,
     await this.syncClient.triggerSync();
     this.markSynced();
     // The sync runs asynchronously; look at the replicas again once it had time to finish.
-    for (const delay of [5_000, 20_000]) {
+    for (const delay of this.stopped ? [] : [5_000, 20_000]) {
       this.timers.push(setTimeout(() => void this.pollConfig().then(() => this.emit('update')).catch(() => undefined), delay));
     }
   }

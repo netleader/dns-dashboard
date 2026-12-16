@@ -49,18 +49,19 @@ function rangeParam(v: unknown): RangeKey {
 }
 
 export async function registerApi(app: FastifyInstance, d: Deps) {
-  const { poller } = d;
-  const updater = d.updater ?? new Updater(poller);
+  // The service graph is replaced when the configuration changes, so everything is read through `d` per request.
+  let fallbackUpdater: Updater | undefined;
+  const currentUpdater = () => d.updater ?? (fallbackUpdater ??= new Updater(d.poller));
   const serverIds = (v: unknown) => {
-    const all = poller.servers.map((s) => s.cfg.id);
+    const all = d.poller.servers.map((s) => s.cfg.id);
     return typeof v === 'string' && all.includes(v) ? [v] : all;
   };
-  const listNames = () => new Map(poller.servers.map((s) => [s.cfg.id, filterListNames(s.filtering)]));
-  const nameOf = () => clientNameResolver(poller.servers, d.stats.knownClientNames());
+  const listNames = () => new Map(d.poller.servers.map((s) => [s.cfg.id, filterListNames(s.filtering)]));
+  const nameOf = () => clientNameResolver(d.poller.servers, d.stats.knownClientNames());
 
   /** Settings routes: applies the write, answers over HTTP and refreshes the overview on success. */
   const settingsWrite = (reply: FastifyReply, write: SettingsWrite) =>
-    replySettingsWrite(reply, poller, write, { refresh: d.refresh });
+    replySettingsWrite(reply, d.poller, write, { refresh: d.refresh });
 
   async function finish(reply: FastifyReply, body: object) {
     await d.refresh().catch(() => undefined);
@@ -104,7 +105,7 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
     async (req) => {
       const limit = Math.min(200, Math.max(10, Number(req.query.limit) || 50));
       const status = RESPONSE_STATUSES.has(req.query.status ?? '') ? req.query.status : 'all';
-      const targets = poller.servers.filter((s) => serverIds(req.query.server).includes(s.cfg.id) && s.online);
+      const targets = d.poller.servers.filter((s) => serverIds(req.query.server).includes(s.cfg.id) && s.online);
       const name = nameOf();
       const errors: Array<{ server: string; error: string }> = [];
       const entries: LogEntry[] = [];
@@ -131,7 +132,7 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
   );
 
   app.get<{ Querystring: { range?: string } }>('/api/clients', async (req) => {
-    const ids = poller.servers.map((s) => s.cfg.id);
+    const ids = d.poller.servers.map((s) => s.cfg.id);
     const activity = d.stats.clientActivity(windowFor(rangeParam(req.query.range)), ids);
     const name = nameOf();
 
@@ -149,7 +150,7 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
     const rows = new Map<string, Row>();
     const configuredByName = new Map<string, Row>();
     // Configured clients are synced, so the same client appears on every server.
-    for (const s of poller.servers) {
+    for (const s of d.poller.servers) {
       for (const c of s.clients?.clients ?? []) {
         if (configuredByName.has(c.name)) continue;
         const row: Row = { key: c.name, name: c.name, source: 'configured', ids: c.ids ?? [], tags: c.tags ?? [], count: 0, blocked: 0, perServer: {}, lastSeen: null };
@@ -159,7 +160,7 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
     }
     const byId = new Map<string, Row>();
     for (const row of configuredByName.values()) for (const id of row.ids) byId.set(id, row);
-    for (const s of poller.servers) {
+    for (const s of d.poller.servers) {
       for (const a of s.clients?.auto_clients ?? []) {
         if (byId.has(a.ip) || rows.has(a.ip)) continue;
         const row: Row = { key: a.ip, name: a.name || undefined, source: a.source, ids: [a.ip], tags: [], count: 0, blocked: 0, perServer: {}, lastSeen: null };
@@ -215,10 +216,10 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
   });
 
   app.get('/api/servers', async () => {
-    const originId = poller.originId();
+    const originId = d.poller.originId();
     const now = Date.now();
     return {
-      servers: poller.servers.map((s) => {
+      servers: d.poller.servers.map((s) => {
         const interval = s.filtering?.interval ?? 0;
         const lists = (all: AgFilter[] | null) =>
           (all ?? []).map((f) => ({
@@ -230,7 +231,7 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
             stale: f.enabled && isStale(f.last_updated, interval, now),
           }));
         return {
-          ...serverSummary(s, originId, now, poller.latestRelease),
+          ...serverSummary(s, originId, now, d.poller.latestRelease),
           configAt: s.configAt ?? null,
           dnsInfo: s.dnsInfo ?? null,
           filtering: s.filtering
@@ -260,10 +261,10 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
   app.get<{ Querystring: { name?: string } }>('/api/check-host', async (req, reply) => {
     const name = (req.query.name ?? '').trim().toLowerCase();
     if (!DOMAIN_RE.test(name)) return reply.code(400).send({ error: 'Invalid domain' });
-    const origin = poller.server(poller.originId())!;
+    const origin = d.poller.server(d.poller.originId())!;
     const rules = origin.filtering?.user_rules ?? [];
     const results = await Promise.all(
-      poller.servers.map(async (s) => {
+      d.poller.servers.map(async (s) => {
         try {
           const r = await s.client.checkHost(name);
           const lists = filterListNames(s.filtering);
@@ -288,7 +289,7 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
   // ---- Settings: filter lists ---------------------------------------------
 
   app.get('/api/settings/filters', async () => {
-    const status = await poller.server(poller.originId())!.client.filteringStatus();
+    const status = await d.poller.server(d.poller.originId())!.client.filteringStatus();
     const items = (all: AgFilter[] | null) =>
       (all ?? []).map((f) => ({
         name: f.name,
@@ -336,7 +337,7 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
 
   app.get('/api/settings/rules', async (_req, reply) => {
     try {
-      const status = await poller.server(poller.originId())!.client.filteringStatus();
+      const status = await d.poller.server(d.poller.originId())!.client.filteringStatus();
       return { rules: status.user_rules ?? [] };
     } catch (err) {
       return reply.code(502).send({ error: errorMessage(err) });
@@ -353,7 +354,7 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
   // ---- Settings: blocked services ------------------------------------------
 
   app.get('/api/settings/blocked-services', async (_req, reply) => {
-    const origin = poller.server(poller.originId())!;
+    const origin = d.poller.server(d.poller.originId())!;
     try {
       const [all, selected] = await Promise.all([origin.client.blockedServicesAll(), origin.client.blockedServices()]);
       return {
@@ -374,7 +375,7 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
     if ('error' in schedule) return reply.code(400).send({ error: schedule.error });
 
     // Only ids from the origin's catalogue may be written.
-    const origin = poller.server(poller.originId())!;
+    const origin = d.poller.server(d.poller.originId())!;
     let known: Set<string>;
     try {
       known = new Set(serviceCatalogue(await origin.client.blockedServicesAll()).map((s) => s.id));
@@ -391,7 +392,7 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
 
   app.get('/api/settings/access', async (_req, reply) => {
     try {
-      return accessLists(await poller.server(poller.originId())!.client.accessList());
+      return accessLists(await d.poller.server(d.poller.originId())!.client.accessList());
     } catch (err) {
       return reply.code(502).send({ error: errorMessage(err) });
     }
@@ -406,7 +407,7 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
   // ---- Settings: DNS rewrites ----------------------------------------------
 
   app.get('/api/settings/rewrites', async (_req, reply) => {
-    const origin = poller.server(poller.originId())!;
+    const origin = d.poller.server(d.poller.originId())!;
     try {
       const list = (await origin.client.rewrites()) ?? [];
       return list.map((r) => ({ domain: r.domain, answer: r.answer }));
@@ -439,7 +440,7 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
 
   app.get('/api/settings/general', async (_req, reply) => {
     try {
-      return await readGeneral(poller.server(poller.originId())!.client);
+      return await readGeneral(d.poller.server(d.poller.originId())!.client);
     } catch (err) {
       return reply.code(502).send({ error: errorMessage(err) });
     }
@@ -455,7 +456,7 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
 
   app.get('/api/settings/clients', async (_req, reply) => {
     try {
-      return clientsSettings(await poller.server(poller.originId())!.client.clients());
+      return clientsSettings(await d.poller.server(d.poller.originId())!.client.clients());
     } catch (err) {
       return reply.code(502).send({ error: errorMessage(err) });
     }
@@ -465,7 +466,7 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
   async function validClient(reply: FastifyReply, body: unknown, currentName?: string) {
     let current;
     try {
-      current = clientsSettings(await poller.server(poller.originId())!.client.clients());
+      current = clientsSettings(await d.poller.server(d.poller.originId())!.client.clients());
     } catch (err) {
       reply.code(502).send({ error: errorMessage(err) });
       return null;
@@ -506,21 +507,21 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
     if (durationMs !== undefined && (durationMs < 1000 || durationMs > 24 * 3600_000)) {
       return reply.code(400).send({ error: 'Invalid duration' });
     }
-    const results = await settleWrites(poller.servers, (s) => s.client.setProtection(enabled, durationMs));
+    const results = await settleWrites(d.poller.servers, (s) => s.client.setProtection(enabled, durationMs));
     return finish(reply, { results });
   });
 
   app.post('/api/actions/cache-clear', async (_req, reply) =>
-    finish(reply, { results: await settleWrites(poller.servers, (s) => s.client.clearCache()) }),
+    finish(reply, { results: await settleWrites(d.poller.servers, (s) => s.client.clearCache()) }),
   );
 
   app.post('/api/actions/filters-refresh', async (_req, reply) =>
-    finish(reply, { results: await settleWrites(poller.servers, (s) => s.client.refreshFilters()) }),
+    finish(reply, { results: await settleWrites(d.poller.servers, (s) => s.client.refreshFilters()) }),
   );
 
   app.post('/api/actions/sync', async (_req, reply) => {
     try {
-      await poller.triggerSync();
+      await d.poller.triggerSync();
       return finish(reply, { ok: true });
     } catch (err) {
       return reply.code(502).send({ error: errorMessage(err) });
@@ -529,7 +530,7 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
 
   app.post<{ Body: { server?: unknown; force?: unknown } }>('/api/actions/update', async (req, reply) => {
     if (d.rollout?.running) return reply.code(409).send({ error: 'A rollout is running' });
-    const started = updater.start(req.body?.server, req.body?.force === true);
+    const started = currentUpdater().start(req.body?.server, req.body?.force === true);
     if (!started.ok) return reply.code(started.status).send({ error: started.error });
     // The progress is part of the overview; push it right away.
     await d.refresh().catch(() => undefined);
@@ -544,7 +545,7 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
   });
 
   app.post('/api/actions/update-check', async (_req, reply) => {
-    const results = await updater.check();
+    const results = await currentUpdater().check();
     return finish(reply, { results });
   });
 
@@ -564,12 +565,12 @@ export async function registerApi(app: FastifyInstance, d: Deps) {
     };
 
     // With AdGuard Home Sync, write to the origin only and let sync distribute the change.
-    return finish(reply, await applySettingsWrite(poller, apply));
+    return finish(reply, await applySettingsWrite(d.poller, apply));
   });
 
   // ---- Settings ------------------------------------------------------------
 
-  registerDnsSettings(app, poller, settingsWrite);
+  registerDnsSettings(app, () => d.poller, settingsWrite);
 }
 
 /** Filter list sources AdGuard accepts: an http(s) URL or an absolute file path on the server. */

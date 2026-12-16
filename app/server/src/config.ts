@@ -71,7 +71,7 @@ export const DEFAULT_SESSION_DAYS = 30;
 export const DEFAULT_OIDC_NAME = 'SSO';
 export const DEFAULT_OIDC_SCOPES = ['openid', 'profile', 'email'];
 export const DEFAULT_UPDATE_CHECK_URL = 'https://static.adtidy.org/adguardhome/release/version.json';
-const DEFAULT_COLORS = ['#199e70', '#9085e9', '#e66767', '#c98500'];
+export const DEFAULT_COLORS = ['#199e70', '#9085e9', '#e66767', '#c98500'];
 const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'];
 
 interface Raw {
