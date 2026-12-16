@@ -7,7 +7,7 @@ import { MIN_PASSWORD_LENGTH, accountPasswordOk, hashPassword } from '../passwor
 
 const DOCKER_TEST_TIMEOUT_MS = 5_000;
 
-export type ConfigSource = 'store' | 'environment';
+export type ConfigSource = 'store';
 
 interface Deps {
   current: () => { source: ConfigSource; config: StoredConfig };

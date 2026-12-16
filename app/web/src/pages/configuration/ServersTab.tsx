@@ -27,7 +27,7 @@ interface SyncDoc {
   passwordSet: boolean;
 }
 interface ConfigDoc {
-  source: 'store' | 'environment';
+  source: 'store';
   servers: ServerDoc[];
   sync?: SyncDoc;
   origin: string;
@@ -523,7 +523,6 @@ export function ServersTab() {
 
   return (
     <div className="space-y-5">
-      {doc.source === 'environment' && <p className="text-sm text-ink-3">{t('config.srv.envHint')}</p>}
       <Card>
         <CardHeader
           title={t('config.srv.title')}

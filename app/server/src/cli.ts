@@ -1,5 +1,5 @@
 import { ConfigStore, type StoredConfig } from './config-store.ts';
-import { type AuthMode, authModeOf, loadConfig } from './config.ts';
+import { type AuthMode, authModeOf } from './config.ts';
 import { dataDirFrom } from './app.ts';
 import { errorMessage } from './http.ts';
 import { hashPassword, randomPassword } from './password.ts';
@@ -20,14 +20,9 @@ async function resetPassword(env: NodeJS.ProcessEnv): Promise<void> {
   const dataDir = dataDirFrom(env);
   const store = new ConfigStore(dataDir);
   try {
-    let config: StoredConfig | undefined = store.get();
+    const config: StoredConfig | undefined = store.get();
     if (!config) {
-      if (!env.DNS1_URL?.trim() && !env.DNS1_URL_FILE?.trim()) {
-        throw new Error(`There is no configuration in ${dataDir} yet: open the dashboard in a browser to run the setup`);
-      }
-      // The dashboard runs from the environment: take that configuration over into the store.
-      const { dataDir: _dir, port: _port, ...fromEnvironment } = loadConfig(env);
-      config = fromEnvironment;
+      throw new Error(`There is no configuration in ${dataDir} yet: open the dashboard in a browser and run the setup first`);
     }
     const username = config.auth?.username ?? DEFAULT_USERNAME;
     const password = randomPassword();

@@ -9,17 +9,16 @@ import { ConfigStore } from '../src/config-store.ts';
 
 // Ticket #61: first-run setup (AC-1 to AC-3).
 // Public interface used here (decisions recorded on the ticket):
-//   buildApp({ env, dataDir, start: false }) does not throw when the store is empty and DNS1_URL is unset: the app
-//     starts in setup mode instead.
-//   Setup mode = the store holds no sign-in decision and the environment fallback has no configuration (DNS1_URL
-//     unset). In setup mode every route except /healthz, static files and the setup endpoints answers
+//   buildApp({ env, dataDir, start: false }) does not throw when the store is empty: the app starts in setup mode.
+//   Setup mode = the store holds no configuration. Since #63 the environment (DNS1_URL, AUTH_*, …) is ignored, so
+//     it does not prevent the setup either. In setup mode every route except /healthz, static files and the setup endpoints answers
 //     503 { setupRequired: true } (including /api/auth/session and /api/auth/login).
 //   GET  /api/setup -> 200 { setupRequired: boolean } (always public)
 //   POST /api/setup { mode: 'local', username, password } | { mode: 'none' }
 //     -> 200 on success; for 'local' it sets the session cookie dns_dashboard_session.
 //     -> 400 { errors: [{ path, message }] } for an empty username ('username') or a password shorter than 12
 //        characters ('password'); setup stays pending.
-//     -> 409 once setup is no longer pending (the first successful call wins; also with the environment fallback).
+//     -> 409 once setup is no longer pending (the first successful call wins).
 //   The sign-in decision lives in the stored config as `authMode` ('local' | 'oidc' | 'local+oidc' | 'none'); the
 //   local account as `auth: { username, passwordHash }` where passwordHash is a scrypt hash ("scrypt$…"), never the
 //   plain password. GET /api/config reports `authMode` and `auth: { username, passwordSet }`.
@@ -153,22 +152,20 @@ test('AC-1: in setup mode /healthz, GET /api/setup and the static frontend still
   assert.ok(!index.body.includes('setupRequired'), 'the static frontend must not answer the setup gate');
 });
 
-test('AC-1: with an empty store but DNS1_URL set, the environment fallback runs as today and no setup is offered', async () => {
-  const s = await start({ env: { DNS1_URL: 'http://192.0.2.21' } });
-  await assertSetupRequired(s.app, false);
+test('AC-1: with an empty store but DNS1_URL set, the setup is still offered (#63: the environment is ignored)', async () => {
+  const s = await start({ env: { DNS1_URL: 'http://192.0.2.21', AUTH_USERNAME: 'env-admin', AUTH_PASSWORD: 'env-pw-Lr73Kq90' } });
+  await assertSetupRequired(s.app, true);
+  assertSetupGate(await s.app.inject({ method: 'GET', url: '/api/overview' }), 'GET /api/overview');
 
-  const overview = await s.app.inject({ method: 'GET', url: '/api/overview' });
-  assert.equal(overview.statusCode, 200, overview.body);
-  const cfg = await s.app.inject({ method: 'GET', url: '/api/config' });
-  assert.equal(cfg.statusCode, 200, cfg.body);
-  assert.equal(jsonOf(cfg).source, 'environment');
-
-  // Nobody can take over an instance that runs from the environment.
+  // The first visitor sets the dashboard up; the environment account plays no part.
   const res = await postSetup(s.app, { mode: 'local', ...ADMIN });
-  assert.equal(res.statusCode, 409, res.body);
-  assert.equal(sessionCookie(res), undefined);
-  const session = await s.app.inject({ method: 'GET', url: '/api/auth/session' });
-  assert.equal(jsonOf(session).authRequired, false, 'the environment config (no sign-in) stays in effect');
+  assert.equal(res.statusCode, 200, res.body);
+  assert.ok(sessionCookie(res), 'setup signs the visitor in');
+  await assertSetupRequired(s.app, false);
+  assert.equal((await login(s.app, { username: 'env-admin', password: 'env-pw-Lr73Kq90' }, '198.51.100.40')).statusCode, 401);
+  const cfg = await s.app.inject({ method: 'GET', url: '/api/config', headers: withCookie(sessionCookie(res)!) });
+  assert.equal(cfg.statusCode, 200, cfg.body);
+  assert.deepEqual(jsonOf(cfg).servers, [], 'no server is taken over from DNS1_URL');
 });
 
 // ---------------------------------------------------------------- AC-2

@@ -40,7 +40,7 @@ export interface BuiltApp {
   close: () => Promise<void>;
 }
 
-/** The environment configuration is invalid (only reported while the store holds no configuration). */
+/** The stored configuration cannot be read. */
 export class ConfigError extends Error {}
 
 /** The service graph that is rebuilt whenever the configuration changes. */
@@ -54,25 +54,9 @@ interface Graph {
   docker?: DockerClient;
 }
 
-/** DATA_DIR (or the file named by DATA_DIR_FILE): the one setting needed before the configuration can be read. */
+/** DATA_DIR: the one setting needed before the configuration can be read. */
 export function dataDirFrom(env: NodeJS.ProcessEnv): string {
-  const inline = env.DATA_DIR?.trim();
-  if (inline) return inline;
-  const file = env.DATA_DIR_FILE?.trim();
-  if (file) {
-    try {
-      const value = readFileSync(file, 'utf8').trim();
-      if (value) return value;
-    } catch {
-      // loadConfig reports the unreadable file
-    }
-  }
-  return './.data';
-}
-
-/** True when the environment names no server (DNS1_URL / DNS1_URL_FILE unset): then an empty store means a first run. */
-function environmentHasNoServer(env: NodeJS.ProcessEnv): boolean {
-  return !env.DNS1_URL?.trim() && !env.DNS1_URL_FILE?.trim();
+  return loadConfig(env).dataDir;
 }
 
 /** Key order independent JSON, to compare configurations. */
@@ -99,8 +83,7 @@ const signInOf = (config: AppConfig): SignInSettings => ({
 });
 
 function portFrom(env: NodeJS.ProcessEnv): number {
-  const n = Number(env.PORT?.trim());
-  return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 8099;
+  return loadConfig(env).port;
 }
 
 function defaultVersion(): string {
@@ -109,7 +92,7 @@ function defaultVersion(): string {
 
 /**
  * Builds the whole service graph and the HTTP app without listening. The configuration comes from the store
- * once it holds one (the environment is then ignored), otherwise from the environment variables.
+ * (an empty store means the first-run setup). The environment only supplies PORT and DATA_DIR.
  */
 export async function buildApp(opts: BuildAppOptions): Promise<BuiltApp> {
   const { env, dataDir } = opts;
@@ -119,29 +102,21 @@ export async function buildApp(opts: BuildAppOptions): Promise<BuiltApp> {
   const storeFile = join(dataDir, 'config.db');
   const storeExisted = existsSync(storeFile);
   const store = new ConfigStore(dataDir);
-  let source: ConfigSource;
+  const source: ConfigSource = 'store';
   let config: AppConfig;
   /** What the configuration page shows and patches: the stored document (advanced options only when set). */
   let shown: StoredConfig;
-  /** First run: nothing stored and nothing in the environment; the first visitor decides how sign-in works. */
+  /** First run: nothing stored; the first visitor decides how sign-in works. */
   let setupPending = false;
   try {
     const stored = store.get();
     if (stored) {
-      source = 'store';
       shown = stored;
-      config = { ...withDefaults(stored), dataDir, port: portFrom(env) };
-    } else if (environmentHasNoServer(env)) {
-      source = 'store';
+    } else {
       setupPending = true;
       shown = emptyConfig();
-      config = { ...withDefaults(shown), dataDir, port: portFrom(env) };
-    } else {
-      source = 'environment';
-      config = { ...loadConfig(env), dataDir };
-      const { dataDir: _dir, port: _port, ...fromEnv } = config;
-      shown = fromEnv;
     }
+    config = { ...withDefaults(shown), dataDir, port: portFrom(env) };
   } catch (err) {
     store.close();
     // Do not leave a fresh, empty store behind when the start fails.
@@ -236,11 +211,7 @@ export async function buildApp(opts: BuildAppOptions): Promise<BuiltApp> {
     if (setupPending) {
       console.warn('Setup required: open the dashboard in a browser to create the local account. Whoever finishes the setup first owns the dashboard.');
     } else if (!activeSignIn(config).auth && !activeSignIn(config).oidc) {
-      console.warn(
-        source === 'store'
-          ? 'No sign-in is configured: the dashboard is open to everyone who can reach it. Use a reverse proxy with authentication or configure sign-in.'
-          : 'Neither AUTH_USERNAME/AUTH_PASSWORD nor OIDC_* are set: the dashboard is open to everyone who can reach it. Use a reverse proxy with authentication or set them.',
-      );
+      console.warn('No sign-in is configured: the dashboard is open to everyone who can reach it. Use a reverse proxy with authentication or configure sign-in.');
     }
     const oidc = activeSignIn(config).oidc;
     if (oidc) {
@@ -300,14 +271,12 @@ export async function buildApp(opts: BuildAppOptions): Promise<BuiltApp> {
       if (canonical(withoutSignIn(full)) === canonical(withoutSignIn(graph.config))) {
         // Only the sign-in changed: no need to restart the pollers.
         store.save(next);
-        source = 'store';
         shown = next;
         graph.config = full;
       } else {
         // Build first: if that fails the old graph keeps running and nothing is saved.
         const built = createGraph(full);
         store.save(next);
-        source = 'store';
         shown = next;
         // Removed servers lose their history: a later server may reuse the id.
         const kept = new Set(next.servers.map((x) => x.id));
@@ -331,7 +300,6 @@ export async function buildApp(opts: BuildAppOptions): Promise<BuiltApp> {
     finish: async (account: LocalAccount | undefined) => {
       const next: StoredConfig = { ...emptyConfig(), authMode: account ? 'local' : 'none', ...(account ? { auth: account } : {}) };
       store.save(next);
-      source = 'store';
       shown = next;
       graph.config = { ...withDefaults(next), dataDir, port: graph.config.port };
       setupPending = false;
