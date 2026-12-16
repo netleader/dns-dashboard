@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { type AuthSession, type Overview, getJson, onUnauthorized } from './api';
+import { type AuthMethods, type AuthSession, type Overview, getJson, onUnauthorized } from './api';
 
 const SESSION_RETRY_MS = 5_000;
+const PASSWORD_ONLY: AuthMethods = { password: true, oidc: null };
 
 /**
  * Sign-in state. `session` stays null until the server has answered (a failed request is retried), so the app can
@@ -31,8 +32,15 @@ export function useSession() {
     };
   }, []);
 
-  const signedIn = useCallback((username: string) => setSession({ authRequired: true, authenticated: true, username }), []);
-  const signedOut = useCallback(() => setSession({ authRequired: true, authenticated: false, username: null }), []);
+  // Keep the sign-in methods the server reported, so the sign-in page offers them again after signing out.
+  const signedIn = useCallback(
+    (username: string) => setSession((s) => ({ authRequired: true, authenticated: true, username, methods: s?.methods ?? PASSWORD_ONLY })),
+    [],
+  );
+  const signedOut = useCallback(
+    () => setSession((s) => ({ authRequired: true, authenticated: false, username: null, methods: s?.methods ?? PASSWORD_ONLY })),
+    [],
+  );
   return { session, signedIn, signedOut };
 }
 

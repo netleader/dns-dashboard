@@ -42,9 +42,9 @@ function backend(putAnswer: () => Response) {
   const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     const method = (init?.method ?? 'GET').toUpperCase();
-    // Ticket #46: the app asks GET api/auth/session first; "no auth configured" lets the dashboard render.
+    // Ticket #46: the app asks GET api/auth/session first; "no auth configured" lets the dashboard render (#56: with `methods`).
     if (/(^|\/)api\/auth\/session(\?|$)/.test(url)) {
-      return Promise.resolve(json({ authRequired: false, authenticated: false, username: null }));
+      return Promise.resolve(json({ authRequired: false, authenticated: false, username: null, methods: { password: false, oidc: null } }));
     }
     if (url.includes('api/settings/general')) {
       if (method === 'GET') return Promise.resolve(json(GENERAL));

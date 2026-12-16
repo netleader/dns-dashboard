@@ -25,7 +25,7 @@ const NAV = [
 export function App() {
   const { session, signedIn, signedOut } = useSession();
   if (!session) return <SessionLoading />;
-  if (session.authRequired && !session.authenticated) return <SignInPage onSignedIn={signedIn} />;
+  if (session.authRequired && !session.authenticated) return <SignInPage methods={session.methods} onSignedIn={signedIn} />;
   return <Dashboard onSignedOut={session.authRequired ? signedOut : undefined} />;
 }
 

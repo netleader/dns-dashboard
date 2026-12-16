@@ -32,8 +32,8 @@ class FakeEventSource {
 
 type Client = Record<string, unknown> & { name: string; ids: string[]; tags: string[] };
 
-// Ticket #46: the app asks GET api/auth/session first; "no auth configured" lets the dashboard render.
-const NO_AUTH = { authRequired: false, authenticated: false, username: null };
+// Ticket #46: the app asks GET api/auth/session first; "no auth configured" lets the dashboard render (#56: with `methods`).
+const NO_AUTH = { authRequired: false, authenticated: false, username: null, methods: { password: false, oidc: null } };
 const isSession = (url: string) => /(^|\/)api\/auth\/session(\?|$)/.test(url);
 
 const SAFE_SEARCH = { enabled: true, bing: true, duckduckgo: true, ecosia: true, google: true, pixabay: false, yandex: true, youtube: false };

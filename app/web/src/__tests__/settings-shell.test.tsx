@@ -12,8 +12,8 @@ class FakeEventSource {
   close() {}
 }
 
-// Ticket #46: the app asks GET api/auth/session first; "no auth configured" lets the dashboard render.
-const NO_AUTH = { authRequired: false, authenticated: false, username: null };
+// Ticket #46: the app asks GET api/auth/session first; "no auth configured" lets the dashboard render (#56: with `methods`).
+const NO_AUTH = { authRequired: false, authenticated: false, username: null, methods: { password: false, oidc: null } };
 const isSession = (url: string) => /(^|\/)api\/auth\/session(\?|$)/.test(url);
 
 beforeEach(() => {

@@ -57,6 +57,13 @@ Everything is configured with environment variables. Every variable also accepts
 | `DNS_PROBE_INTERVAL` | no | 60 | 10–3600 s | Seconds between probes |
 | `UPDATE_CHECK_URL` | no | `https://static.adtidy.org/adguardhome/release/version.json` | http(s) URL | Release channel (JSON with `version`) for servers without a working built-in update check |
 | `AUTH_USERNAME` / `AUTH_PASSWORD` | no | – | text | Built-in sign-in page with sessions; only together. Basic Auth stays accepted for API clients |
+| `OIDC_ISSUER` | no | – | https URL | OpenID Connect issuer, used exactly as given (keep a trailing slash), e.g. `https://auth.example.com/application/o/dns-dashboard/`. Enables single sign-on together with the next three |
+| `OIDC_CLIENT_ID` | no | – | text | Client ID of the OIDC provider |
+| `OIDC_CLIENT_SECRET` | no | – | text | Client secret (use `OIDC_CLIENT_SECRET_FILE` with a Docker secret); never logged or sent to the browser |
+| `PUBLIC_URL` | with OIDC | – | http(s) URL | External base URL of the dashboard, e.g. `https://dns.example.com`. The redirect URI is `<PUBLIC_URL>/api/auth/oidc/callback`; a trailing slash is ignored |
+| `OIDC_NAME` | no | `SSO` | text | Label of the button: "Sign in with `<name>`" |
+| `OIDC_SCOPES` | no | `openid profile email` | space-separated | Requested scopes; must contain `openid` |
+| `OIDC_ALLOWED_GROUPS` | no | – | comma-separated | Only users whose ID token `groups` claim contains at least one of these groups may sign in |
 | `SESSION_DAYS` | no | 30 | 1–365 | Days a sign-in session stays valid |
 | `PORT` | no | 8099 | 1–65535 | Listen port |
 | `DATA_DIR` | no | `/data` in the image | path | Directory for the databases |
@@ -76,6 +83,14 @@ The dashboard can pause protection and write allow and block rules on all your D
 
 - **Reverse proxy with TLS** is the recommended setup (see `compose.yaml`). Credentials of your AdGuard servers never leave the backend.
 - **Built-in sign-in:** set `AUTH_USERNAME` and `AUTH_PASSWORD` (or `AUTH_PASSWORD_FILE`, e.g. a Docker secret, see `compose.yaml`) and the dashboard shows a sign-in page. A successful sign-in sets the `dns_dashboard_session` cookie (`HttpOnly`, `SameSite=Strict`, `Secure` over HTTPS) that lasts `SESSION_DAYS` days. The server stores only a hash of the session token in `DATA_DIR`, so sessions survive restarts and updates; changing the username or password signs everyone out. The password is compared in constant time. All `/api/*` routes except `/api/auth/*` need a session; `/healthz` and the static frontend stay public. A valid `Authorization: Basic` header is still accepted on `/api/*` for scripts. If you already authenticate at the proxy (Traefik basicauth, forward auth), leave both unset; the server then logs a warning at startup.
+- **Single sign-on (OpenID Connect):** set `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` (or `OIDC_CLIENT_SECRET_FILE`) and `PUBLIC_URL`, and the sign-in page shows a "Sign in with `<OIDC_NAME>`" button. Setting only some of them is a startup error. It uses the authorization code flow with PKCE (S256), `state` and `nonce`; the ID token's signature (JWKS), `iss`, `aud`, `exp` and `nonce` are validated with [openid-client](https://github.com/panva/openid-client). A successful sign-in creates the same session cookie as the local sign-in, named after the token's `preferred_username` (or `sub`). Local sign-in and SSO can be active together; with only OIDC configured there is no password sign-in and Basic Auth is not accepted. The provider's discovery document is fetched on first use, so the dashboard starts even when the provider is down. Changing the OIDC issuer, client ID or client secret signs everyone out. Failed sign-ins return to the sign-in page with a message; details are only logged by the server.
+- **Authentik setup** (other providers work the same way):
+  1. *Applications → Providers → Create → OAuth2/OpenID Provider*, client type **Confidential**. Note the client ID and secret.
+  2. Redirect URI: `https://<host>/api/auth/oidc/callback` with matching mode **Strict** (`<host>` is the host of `PUBLIC_URL`).
+  3. Enable the grant type `authorization_code` (the default for a confidential client).
+  4. Signing key: an RS256 key, e.g. *authentik Self-signed Certificate*. Without a signing key Authentik signs with HS256, which the dashboard does not accept.
+  5. Create an application for the provider. Its slug is part of the issuer: `https://<authentik>/application/o/<slug>/` (copy the *OpenID Configuration Issuer* from the provider page, including the trailing slash).
+  6. Optional: bind groups or users to the application so only they can sign in, or set `OIDC_ALLOWED_GROUPS` (add the scope that provides the `groups` claim to `OIDC_SCOPES` if your provider does not include it in `profile`).
 - **Brute-force throttle:** after 5 failed credential checks (sign-in or Basic header) from one client address within 15 minutes, further attempts from that address get `429` with a `Retry-After` header until the window has passed; a successful sign-in resets the counter. Behind a reverse proxy the client address is the proxy, so the limit then applies to all users together.
 - **Cross-site protection:** state-changing requests with `Sec-Fetch-Site: cross-site` or `same-site` are rejected with 403.
 - **`GET /healthz`** returns `{"status":"ok","version":"…"}` without authentication. It only reports that the process is alive, independent of AdGuard Home. The image uses it for its `HEALTHCHECK`.

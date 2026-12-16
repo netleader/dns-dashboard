@@ -34,9 +34,20 @@ services:
       AUTH_USERNAME: ${AUTH_USERNAME:-}
       AUTH_PASSWORD_FILE: /run/secrets/dns_dashboard_password
       SESSION_DAYS: 30
+      # Optional single sign-on with OpenID Connect (e.g. Authentik, see README). Redirect URI at the provider:
+      # https://dns-dashboard.example.com/api/auth/oidc/callback. The client secret is a Docker secret
+      # (file ./secrets/oidc_client_secret); also uncomment it under secrets below.
+      # PUBLIC_URL: https://dns-dashboard.example.com
+      # OIDC_ISSUER: https://auth.example.com/application/o/dns-dashboard/
+      # OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      # OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
+      # OIDC_NAME: Authentik
+      # OIDC_SCOPES: openid profile email
+      # OIDC_ALLOWED_GROUPS: admins,dns
     secrets:
       - dns_dashboard_password
       # - watchtower_token
+      # - oidc_client_secret
     volumes:
       - dns-dashboard-data:/data
       # - /var/run/docker.sock:/var/run/docker.sock   # root-equivalent access to this host, see README
@@ -65,3 +76,5 @@ secrets:
     file: ./secrets/dns_dashboard_password
   # watchtower_token:
   #   file: ./secrets/watchtower_token
+  # oidc_client_secret:
+  #   file: ./secrets/oidc_client_secret

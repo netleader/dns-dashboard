@@ -17,6 +17,8 @@ import { App } from '../App';
 // - Dashboard with authRequired && authenticated: a button named exactly "Sign out"; clicking it sends
 //   `POST api/auth/logout` and shows the sign-in page. With authRequired false there is no "Sign out" button.
 // - Any API request answering 401 while the dashboard is shown switches to the sign-in page.
+// Ticket #56: the session answer also carries `methods: { password: boolean, oidc: { name } | null }`; the fake
+// backend below sends `{ password: true, oidc: null }` unless a test sets other methods.
 
 const WAIT_RE = /wait|try again|later/i;
 
@@ -41,6 +43,7 @@ interface Call {
 }
 
 type SessionMode = 'ok' | 'pending' | 'fail';
+type Methods = { password: boolean; oidc: { name: string } | null };
 type LoginAnswer = 'ok' | 401 | 429;
 
 const RULES = ['||ads.example^', '@@||ok.example^'];
@@ -60,8 +63,15 @@ function pathOf(input: RequestInfo | URL): string {
 }
 
 /** Fake dashboard backend with session state. Unknown routes stay pending (loading state). */
-function fakeBackend(initial: { authRequired: boolean; authenticated: boolean; username?: string | null; session?: SessionMode }) {
+function fakeBackend(initial: {
+  authRequired: boolean;
+  authenticated: boolean;
+  username?: string | null;
+  session?: SessionMode;
+  methods?: Methods;
+}) {
   const state = {
+    methods: initial.methods ?? (initial.authRequired ? { password: true, oidc: null } : { password: false, oidc: null }),
     authRequired: initial.authRequired,
     authenticated: initial.authenticated,
     username: initial.username ?? null,
@@ -88,6 +98,7 @@ function fakeBackend(initial: { authRequired: boolean; authenticated: boolean; u
         authRequired: state.authRequired,
         authenticated: state.authRequired && state.authenticated,
         username: state.authRequired && state.authenticated ? state.username : null,
+        methods: state.methods,
       });
     }
     if (path === 'api/auth/login' && method === 'POST') {
@@ -129,6 +140,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   window.location.hash = '';
+  window.history.replaceState(null, '', '/');
 });
 
 const usernameField = () => screen.getByLabelText('Username') as HTMLInputElement;
@@ -329,4 +341,184 @@ test('AC-14: a write answering 401 on the dashboard switches to the sign-in page
   await waitFor(() => expect(backend.callsTo('api/settings/rules', 'PUT')).toHaveLength(1));
   expect(await screen.findByLabelText('Username')).toBeTruthy();
   expect(screen.queryByRole('navigation')).toBeNull();
+});
+
+// ================================================================ Ticket #56 (sign in with OpenID Connect)
+// UI contract:
+// - methods.oidc set: a link (<a href>) or a submit button of a GET form (<form action>) with the accessible name exactly
+//   "Sign in with <name>", whose target is the relative path `api/auth/oidc/start` (a leading "./" is accepted).
+// - methods.password true: the existing form (Username, Password, "Sign in"). With both, the SSO control comes first
+//   and an "or" divider separates it from the form. methods.password false: no username/password fields.
+// - `?auth_error=<code>` in the page URL: a role="alert" message for the code (state, denied, forbidden, failed;
+//   unknown codes show the `failed` message); the parameter is removed from the URL with the History API (no reload,
+//   other parameters and the hash are kept).
+
+const OIDC_START_RE = /^(\.\/)?api\/auth\/oidc\/start$/;
+const AUTH_ERROR_CODES = ['state', 'denied', 'forbidden', 'failed'] as const;
+
+/** The SSO control and the URL it navigates to. */
+function ssoControl(name: string): { el: HTMLElement; target: string | null } {
+  const label = `Sign in with ${name}`;
+  const el = screen.queryByRole('link', { name: label }) ?? screen.getByRole('button', { name: label });
+  if (el.tagName === 'A') return { el, target: el.getAttribute('href') };
+  const form = el.closest('form');
+  return { el, target: form && (form.getAttribute('method') ?? 'get').toLowerCase() === 'get' ? form.getAttribute('action') : null };
+}
+
+const noSsoControl = () => {
+  expect(screen.queryByRole('link', { name: /^Sign in with/ })).toBeNull();
+  expect(screen.queryByRole('button', { name: /^Sign in with/ })).toBeNull();
+  expect(document.querySelector('a[href*="oidc"], form[action*="oidc"]')).toBeNull();
+};
+
+/** Puts `search` (e.g. "?auth_error=state") and a hash into the page URL before the app renders. */
+function setPageUrl(search: string, hash = '#/overview') {
+  window.history.replaceState(null, '', `/${search}${hash}`);
+}
+
+// ---------------------------------------------------------------- #56 AC-12
+
+test('AC-12: with only OIDC the sign-in page shows "Sign in with Authentik" to api/auth/oidc/start and no password form', async () => {
+  const backend = fakeBackend({ authRequired: true, authenticated: false, methods: { password: false, oidc: { name: 'Authentik' } } });
+  render(<App />);
+
+  await waitFor(() => ssoControl('Authentik'));
+  const { target } = ssoControl('Authentik');
+  expect(target).toMatch(OIDC_START_RE);
+
+  await settle();
+  expect(screen.queryByLabelText('Username')).toBeNull();
+  expect(screen.queryByLabelText('Password')).toBeNull();
+  expect(document.querySelector('input[type="password"]')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull();
+  expect(screen.queryByRole('navigation')).toBeNull();
+  expect(backend.callsTo('api/auth/login')).toEqual([]);
+});
+
+test('AC-12: the SSO label uses the configured name; with only password the page renders as before without SSO', async () => {
+  fakeBackend({ authRequired: true, authenticated: false, methods: { password: false, oidc: { name: 'Keycloak' } } });
+  render(<App />);
+
+  await waitFor(() => ssoControl('Keycloak'));
+  expect(ssoControl('Keycloak').target).toMatch(OIDC_START_RE);
+  expect(screen.queryByText(/Authentik/)).toBeNull();
+  cleanup();
+
+  // Only password: the #46 form, no SSO control and no divider.
+  fakeBackend({ authRequired: true, authenticated: false, methods: { password: true, oidc: null } });
+  render(<App />);
+  expect(await screen.findByLabelText('Username')).toBeTruthy();
+  expect(passwordField().getAttribute('type')).toBe('password');
+  expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy();
+  await settle();
+  noSsoControl();
+  expect(screen.queryByText(/^\s*or\s*$/i)).toBeNull();
+});
+
+test('AC-12: with both methods the SSO control comes first, then an "or" divider and the password form', async () => {
+  const backend = fakeBackend({ authRequired: true, authenticated: false, methods: { password: true, oidc: { name: 'Authentik' } } });
+  render(<App />);
+
+  const username = await screen.findByLabelText('Username');
+  const { el: sso, target } = ssoControl('Authentik');
+  expect(target).toMatch(OIDC_START_RE);
+  expect(passwordField()).toBeTruthy();
+  const submit = screen.getByRole('button', { name: 'Sign in' });
+  const divider = screen.getByText(/^\s*or\s*$/i);
+
+  const follows = (a: Node, b: Node) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+  expect(follows(sso, divider)).toBe(true);
+  expect(follows(divider, username)).toBe(true);
+
+  // The password form still works.
+  await signInWith('dash-admin', 'pw-web-Kx3');
+  await waitFor(() => expect(backend.callsTo('api/auth/login', 'POST')).toHaveLength(1));
+  expect(await screen.findByRole('navigation')).toBeTruthy();
+  expect(submit.isConnected).toBe(false);
+});
+
+test('AC-12: after sign-out the sign-in page still offers the configured methods', async () => {
+  const backend = fakeBackend({
+    authRequired: true,
+    authenticated: true,
+    username: 'netleader',
+    methods: { password: false, oidc: { name: 'Authentik' } },
+  });
+  window.location.hash = '#/overview';
+  render(<App />);
+
+  fireEvent.click(await screen.findByRole('button', { name: 'Sign out' }));
+  await waitFor(() => expect(backend.callsTo('api/auth/logout', 'POST')).toHaveLength(1));
+  await waitFor(() => ssoControl('Authentik'));
+  expect(ssoControl('Authentik').target).toMatch(OIDC_START_RE);
+  expect(screen.queryByLabelText('Username')).toBeNull();
+});
+
+// ---------------------------------------------------------------- #56 AC-13
+
+/** Renders the app with `?auth_error=<code>` and returns the alert text; asserts the parameter is removed. */
+async function authErrorText(code: string, methods: Methods, AppComponent: typeof App = App, extraSearch = ''): Promise<string> {
+  fakeBackend({ authRequired: true, authenticated: false, methods });
+  setPageUrl(`?${extraSearch}auth_error=${code}`);
+  render(<AppComponent />);
+
+  const alert = await screen.findByRole('alert');
+  const text = (alert.textContent ?? '').trim();
+  await waitFor(() => expect(new URLSearchParams(window.location.search).has('auth_error')).toBe(false));
+  // Removed without a reload: same document, same page, hash kept.
+  expect(alert.isConnected).toBe(true);
+  expect(window.location.pathname).toBe('/');
+  expect(window.location.hash).toBe('#/overview');
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.stubGlobal('EventSource', FakeEventSource);
+  return text;
+}
+
+test('AC-13: each auth_error code shows its own human-readable message and the parameter is removed from the URL', async () => {
+  const oidcOnly: Methods = { password: false, oidc: { name: 'Authentik' } };
+  const texts: Record<string, string> = {};
+  for (const code of AUTH_ERROR_CODES) {
+    const text = await authErrorText(code, oidcOnly);
+    expect(text.length, `message for ${code}`).toBeGreaterThan(10);
+    expect(text).not.toMatch(/auth_error|signin\.|oidc\./);
+    expect(text).not.toBe('Invalid username or password.');
+    texts[code] = text;
+  }
+  expect(new Set(Object.values(texts)).size).toBe(AUTH_ERROR_CODES.length);
+});
+
+test('AC-13: an unknown auth_error code shows the generic failed message', async () => {
+  const methods: Methods = { password: true, oidc: { name: 'Authentik' } };
+  const failed = await authErrorText('failed', methods);
+  const unknown = await authErrorText('no-such-code', methods);
+  expect(unknown).toBe(failed);
+  const forbidden = await authErrorText('forbidden', methods);
+  expect(forbidden).not.toBe(failed);
+});
+
+test('AC-13: the auth_error messages exist in German too and only auth_error is removed from the URL', async () => {
+  const methods: Methods = { password: false, oidc: { name: 'Authentik' } };
+  const en: Record<string, string> = {};
+  for (const code of AUTH_ERROR_CODES) en[code] = await authErrorText(code, methods);
+
+  // A fresh module graph picks up ?lang=de (i18n detects the language on load).
+  window.history.replaceState(null, '', '/?lang=de');
+  vi.resetModules();
+  const { App: AppDe } = await import('../App');
+  const de: Record<string, string> = {};
+  for (const code of AUTH_ERROR_CODES) {
+    de[code] = await authErrorText(code, methods, AppDe, 'lang=de&');
+    expect(de[code], `German message for ${code}`).not.toBe(en[code]);
+    expect(de[code].length).toBeGreaterThan(10);
+  }
+  expect(new Set(Object.values(de)).size).toBe(AUTH_ERROR_CODES.length);
+
+  // Other query parameters survive the removal.
+  fakeBackend({ authRequired: true, authenticated: false, methods });
+  setPageUrl('?lang=de&auth_error=denied');
+  render(<AppDe />);
+  await screen.findByRole('alert');
+  await waitFor(() => expect(new URLSearchParams(window.location.search).has('auth_error')).toBe(false));
+  expect(new URLSearchParams(window.location.search).get('lang')).toBe('de');
 });
