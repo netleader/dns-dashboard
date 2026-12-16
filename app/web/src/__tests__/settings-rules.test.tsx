@@ -44,9 +44,9 @@ beforeEach(() => {
       const method = (init?.method ?? 'GET').toUpperCase();
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
       requests.push({ url, method, body });
-      // Ticket #46: the app asks GET api/auth/session first; "no auth configured" lets the dashboard render.
+      // Ticket #46: the app asks GET api/auth/session first; "no auth configured" lets the dashboard render (#56: with `methods`).
       if (/(^|\/)api\/auth\/session(\?|$)/.test(url)) {
-        return Promise.resolve(json({ authRequired: false, authenticated: false, username: null }));
+        return Promise.resolve(json({ authRequired: false, authenticated: false, username: null, methods: { password: false, oidc: null } }));
       }
       if (isRules(url) && method === 'GET') return Promise.resolve(json({ rules: LOADED }));
       if (isRules(url) && method === 'PUT') {

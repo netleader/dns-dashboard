@@ -24,6 +24,10 @@ const MIN = 60 * SEC;
 const DAY = 86_400 * SEC;
 const T0 = Date.UTC(2026, 11, 1, 12, 0, 0);
 
+// Ticket #56: GET /api/auth/session also reports the sign-in methods (`methods`), last key of the body.
+const NO_METHODS = { password: false, oidc: null };
+const PASSWORD_ONLY = { password: true, oidc: null };
+
 const dirs: string[] = [];
 after(() => {
   for (const d of dirs) rmSync(d, { recursive: true, force: true });
@@ -44,6 +48,18 @@ class Clock {
   }
 }
 
+/** registerSecurity's `oidc` option (ticket #56). */
+interface OidcOpts {
+  issuer: string;
+  clientId: string;
+  clientSecret: string;
+  publicUrl: string;
+  name: string;
+  scopes: string[];
+  allowedGroups?: string[];
+  allowInsecureRequests?: boolean;
+}
+
 interface Built {
   app: FastifyInstance;
   clock: Clock;
@@ -51,12 +67,15 @@ interface Built {
 }
 
 /** Bare Fastify app: health, security (incl. auth routes), a dummy API route and a catch-all static route. */
-async function buildApp(opts: { auth?: Auth; dataDir?: string; sessionDays?: number; clock?: Clock } = {}): Promise<Built> {
+async function buildApp(
+  opts: { auth?: Auth; dataDir?: string; sessionDays?: number; clock?: Clock; oidc?: OidcOpts } = {},
+): Promise<Built> {
   const clock = opts.clock ?? new Clock();
   const dataDir = opts.dataDir ?? tempDir();
   const app = Fastify();
   registerHealth(app, { version: '1.0.0' });
-  await registerSecurity(app, { auth: opts.auth, dataDir, sessionDays: opts.sessionDays ?? 30, now: clock.now });
+  const security = { auth: opts.auth, dataDir, sessionDays: opts.sessionDays ?? 30, now: clock.now };
+  await registerSecurity(app, (opts.oidc ? { ...security, oidc: opts.oidc } : security) as Parameters<typeof registerSecurity>[1]);
   app.get('/api/ping', async () => ({ pong: true }));
   app.post('/api/ping', async () => ({ posted: true }));
   app.get('/*', async (req, reply) =>
@@ -174,7 +193,7 @@ test('AC-1: without auth GET /api/auth/session reports no auth required and /api
   try {
     const res = await session(app);
     assert.equal(res.statusCode, 200);
-    assert.deepEqual(jsonOf(res), { authRequired: false, authenticated: false, username: null });
+    assert.deepEqual(jsonOf(res), { authRequired: false, authenticated: false, username: null, methods: NO_METHODS });
 
     const get = await ping(app);
     assert.equal(get.statusCode, 200);
@@ -227,7 +246,7 @@ test('AC-2: with auth GET /api/auth/session without credentials reports authRequ
   try {
     const res = await session(app);
     assert.equal(res.statusCode, 200);
-    assert.deepEqual(jsonOf(res), { authRequired: true, authenticated: false, username: null });
+    assert.deepEqual(jsonOf(res), { authRequired: true, authenticated: false, username: null, methods: PASSWORD_ONLY });
   } finally {
     await app.close();
   }
@@ -387,7 +406,7 @@ test('AC-3: with the session cookie protected routes answer normally and the ses
 
     const s = await session(app, withCookie(value));
     assert.equal(s.statusCode, 200);
-    assert.deepEqual(jsonOf(s), { authRequired: true, authenticated: true, username: 'operator' });
+    assert.deepEqual(jsonOf(s), { authRequired: true, authenticated: true, username: 'operator', methods: PASSWORD_ONLY });
   } finally {
     await app.close();
   }
@@ -455,7 +474,7 @@ test('AC-5: sign-out answers 200, clears the cookie and the old cookie is reject
 
     assertUnauthorized(await ping(app, withCookie(value)));
     const s = await session(app, withCookie(value));
-    assert.deepEqual(jsonOf(s), { authRequired: true, authenticated: false, username: null });
+    assert.deepEqual(jsonOf(s), { authRequired: true, authenticated: false, username: null, methods: PASSWORD_ONLY });
   } finally {
     await app.close();
   }
@@ -478,7 +497,7 @@ test('AC-6: a session is accepted one second before sessionDays have passed and 
     clock.set(T0 + 2 * DAY + SEC);
     assertUnauthorized(await ping(app, withCookie(late)));
     const s = await session(app, withCookie(late));
-    assert.deepEqual(jsonOf(s), { authRequired: true, authenticated: false, username: null });
+    assert.deepEqual(jsonOf(s), { authRequired: true, authenticated: false, username: null, methods: PASSWORD_ONLY });
   } finally {
     await app.close();
   }
@@ -498,7 +517,7 @@ test('AC-7: sessions survive a restart with the same dataDir and credentials, no
     assert.equal(res.statusCode, 200, 'same dataDir and credentials: session still valid');
     assert.deepEqual(res.json(), { pong: true });
     const s = await session(same.app, withCookie(value));
-    assert.deepEqual(jsonOf(s), { authRequired: true, authenticated: true, username: AUTH.username });
+    assert.deepEqual(jsonOf(s), { authRequired: true, authenticated: true, username: AUTH.username, methods: PASSWORD_ONLY });
   } finally {
     await same.app.close();
   }
@@ -681,6 +700,192 @@ test('AC-9: failed sign-ins and failed Basic checks share one counter', async ()
     await failLogins(app, 3);
     for (let i = 0; i < 2; i++) assertUnauthorized(await ping(app, { authorization: basic('x', 'y') }, IP));
     assertThrottled(await login(app, RIGHT, { ip: IP }), 15 * 60);
+  } finally {
+    await app.close();
+  }
+});
+
+// ================================================================ Ticket #56 (OIDC), parts without an IdP
+// The flows that need an identity provider are in oidc.test.ts. Discovery is lazy, so an unreachable issuer is fine
+// here: none of these tests calls GET /api/auth/oidc/start with OIDC configured.
+
+const OIDC: OidcOpts = {
+  issuer: 'https://auth.home.example.invalid/application/o/dns-dashboard/',
+  clientId: 'dns-dashboard-client',
+  clientSecret: 'oidc-secret-auth-test-Z8',
+  publicUrl: 'https://dns.home.example.invalid',
+  name: 'Authentik',
+  scopes: ['openid', 'profile', 'email'],
+};
+const SESSION_KEYS = ['authRequired', 'authenticated', 'username', 'methods'];
+
+/** Asserts the exact GET /api/auth/session body, including the key order. */
+async function assertSessionBody(app: FastifyInstance, expected: object, headers: Record<string, string> = {}) {
+  const res = await session(app, headers);
+  assert.equal(res.statusCode, 200);
+  const body = jsonOf(res) as object;
+  assert.deepEqual(body, expected);
+  assert.deepEqual(Object.keys(body), SESSION_KEYS, 'key order authRequired, authenticated, username, methods');
+  assert.equal(res.body, JSON.stringify(expected), 'serialized body');
+}
+
+// ---------------------------------------------------------------- #56 AC-1 (session reports the sign-in methods)
+
+test('AC-1: with only local credentials GET /api/auth/session reports methods password true, oidc null', async () => {
+  const { app } = await buildApp({ auth: AUTH });
+  try {
+    await assertSessionBody(app, { authRequired: true, authenticated: false, username: null, methods: { password: true, oidc: null } });
+  } finally {
+    await app.close();
+  }
+});
+
+test('AC-1: with nothing configured GET /api/auth/session reports no auth and no methods', async () => {
+  const { app } = await buildApp();
+  try {
+    await assertSessionBody(app, { authRequired: false, authenticated: false, username: null, methods: { password: false, oidc: null } });
+  } finally {
+    await app.close();
+  }
+});
+
+test('AC-1: with only OIDC GET /api/auth/session reports authRequired and the OIDC name, protected routes answer 401', async () => {
+  const { app } = await buildApp({ oidc: OIDC });
+  try {
+    await assertSessionBody(app, {
+      authRequired: true,
+      authenticated: false,
+      username: null,
+      methods: { password: false, oidc: { name: 'Authentik' } },
+    });
+    assertUnauthorized(await ping(app));
+    const post = await app.inject({ method: 'POST', url: '/api/ping' });
+    assertUnauthorized(post);
+    assert.ok(!post.body.includes('posted'), 'route must not run');
+    assertUnauthorized(await ping(app, withCookie('not-a-real-session-token-0123456789abcdefghijklmnop')));
+    // Public parts stay public.
+    assert.equal((await app.inject({ method: 'GET', url: '/healthz' })).statusCode, 200);
+    assert.equal((await app.inject({ method: 'GET', url: '/' })).statusCode, 200);
+  } finally {
+    await app.close();
+  }
+});
+
+test('AC-1: the OIDC name in methods comes from the configuration', async () => {
+  const { app } = await buildApp({ oidc: { ...OIDC, name: 'Home SSO' }, auth: AUTH });
+  try {
+    await assertSessionBody(app, {
+      authRequired: true,
+      authenticated: false,
+      username: null,
+      methods: { password: true, oidc: { name: 'Home SSO' } },
+    });
+  } finally {
+    await app.close();
+  }
+});
+
+// ---------------------------------------------------------------- #56 AC-7 (routes per configured method)
+
+test('AC-7: without OIDC GET /api/auth/oidc/start and /api/auth/oidc/callback answer 404', async () => {
+  for (const auth of [undefined, AUTH]) {
+    const { app } = await buildApp({ auth });
+    try {
+      for (const url of ['/api/auth/oidc/start', '/api/auth/oidc/callback', '/api/auth/oidc/callback?code=abc&state=xyz']) {
+        const res = await app.inject({ method: 'GET', url });
+        assert.equal(res.statusCode, 404, `${url} (local auth: ${auth !== undefined}): expected 404, got ${res.statusCode}`);
+        assert.equal(res.headers.location, undefined, `${url}: no redirect`);
+        assert.equal(res.headers['set-cookie'], undefined, `${url}: no cookie`);
+      }
+    } finally {
+      await app.close();
+    }
+  }
+});
+
+test('AC-7: with only OIDC POST /api/auth/login answers 404 and any Authorization: Basic header answers 401', async () => {
+  const { app } = await buildApp({ oidc: OIDC });
+  try {
+    for (const body of [{ username: AUTH.username, password: AUTH.password }, { username: '', password: '' }, {}]) {
+      const res = await login(app, body);
+      assert.equal(res.statusCode, 404, `login: expected 404, got ${res.statusCode}: ${res.body}`);
+      assertNoSessionSet(res);
+    }
+    let n = 0;
+    for (const header of [
+      basic(AUTH.username, AUTH.password),
+      basic('netleader', 'anything'),
+      basic(OIDC.clientId, OIDC.clientSecret),
+      basic('', ''),
+      'Basic !!!garbage!!!',
+    ]) {
+      const res = await ping(app, { authorization: header }, `198.51.100.${++n}`);
+      assert.ok(!res.body.includes('pong'), `${header}: route must not run`);
+      assertUnauthorized(res);
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+// ---------------------------------------------------------------- #56 AC-8 (both methods: #46 behaviour holds)
+
+test('AC-8: with local credentials and OIDC local sign-in, the session and Basic Auth work as in #46', async () => {
+  const { app } = await buildApp({ auth: AUTH, oidc: OIDC, sessionDays: 7 });
+  try {
+    const res = await login(app, { username: AUTH.username, password: AUTH.password });
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(jsonOf(res), { ok: true, username: AUTH.username });
+    const c = sessionCookie(res);
+    assert.ok(c && c.value.length >= 43);
+    assert.equal(c.attrs.get('httponly'), true);
+    assert.equal(String(c.attrs.get('samesite')).toLowerCase(), 'strict');
+    assert.equal(c.attrs.get('path'), '/');
+    assert.equal(c.attrs.get('max-age'), String(7 * 86_400));
+
+    const get = await ping(app, withCookie(c.value));
+    assert.equal(get.statusCode, 200);
+    assert.deepEqual(get.json(), { pong: true });
+    await assertSessionBody(
+      app,
+      { authRequired: true, authenticated: true, username: AUTH.username, methods: { password: true, oidc: { name: 'Authentik' } } },
+      withCookie(c.value),
+    );
+
+    const viaBasic = await ping(app, { authorization: basic(AUTH.username, AUTH.password) });
+    assert.equal(viaBasic.statusCode, 200);
+    assert.deepEqual(viaBasic.json(), { pong: true });
+    assertUnauthorized(await ping(app, { authorization: basic(AUTH.username, 'nope') }, '198.51.100.200'));
+
+    const wrong = await login(app, { username: AUTH.username, password: 'nope' }, { ip: '198.51.100.201' });
+    assert.equal(wrong.statusCode, 401);
+    assert.deepEqual(jsonOf(wrong), { error: 'Invalid username or password' });
+  } finally {
+    await app.close();
+  }
+});
+
+test('AC-8: with local credentials and OIDC the throttle blocks after 5 failures and logout ends the session', async () => {
+  const { app, clock } = await buildApp({ auth: AUTH, oidc: OIDC });
+  try {
+    clock.set(T0);
+    await failLogins(app, 3);
+    for (let i = 0; i < 2; i++) assertUnauthorized(await ping(app, { authorization: basic('x', 'y') }, IP));
+    clock.set(T0 + MIN);
+    assertThrottled(await login(app, RIGHT, { ip: IP }), 14 * 60);
+    assert.equal((await ping(app, { authorization: basic(AUTH.username, AUTH.password) }, IP)).statusCode, 429);
+
+    const value = await signIn(app, AUTH, OTHER_IP);
+    assert.equal((await ping(app, withCookie(value))).statusCode, 200);
+    const out = await app.inject({ method: 'POST', url: '/api/auth/logout', headers: withCookie(value) });
+    assert.equal(out.statusCode, 200);
+    assert.equal(sessionCookie(out)?.attrs.get('max-age'), '0');
+    assertUnauthorized(await ping(app, withCookie(value)));
+    await assertSessionBody(
+      app,
+      { authRequired: true, authenticated: false, username: null, methods: { password: true, oidc: { name: 'Authentik' } } },
+      withCookie(value),
+    );
   } finally {
     await app.close();
   }

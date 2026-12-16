@@ -633,3 +633,114 @@ test('AC-1: the conflict is per server: DNS2 with both is an error, a container 
   );
   assert.ok(!message.includes('DNS1_UPDATE'), `the error belongs to dns2 only: ${message}`);
 });
+
+// ---------------------------------------------------------------- #56 AC-11 (OIDC)
+// Interface: AppConfig.oidc?: { issuer, clientId, clientSecret, publicUrl, name, scopes, allowedGroups? } (absent when
+// OIDC is not configured). allowInsecureRequests is never set from the environment. The issuer is used exactly as
+// given (Authentik's issuer ends with a slash and the ID token's `iss` must match it); only PUBLIC_URL loses a
+// trailing slash.
+
+const OIDC_SECRET = 'oidc-cfg-secret-Hn52Qa';
+const OIDC_ENV: Env = {
+  OIDC_ISSUER: 'https://auth.home.darkstate.net/application/o/dns-dashboard/',
+  OIDC_CLIENT_ID: 'dns-dashboard',
+  OIDC_CLIENT_SECRET: OIDC_SECRET,
+  PUBLIC_URL: 'https://dns.home.darkstate.net',
+};
+
+type OidcCfg = {
+  issuer: string;
+  clientId: string;
+  clientSecret: string;
+  publicUrl: string;
+  name: string;
+  scopes: string[];
+  allowedGroups?: string[];
+  allowInsecureRequests?: boolean;
+};
+const oidcOf = (env: Env) => (load(env) as unknown as { oidc?: OidcCfg }).oidc;
+
+test('AC-11: all four required variables build oidc with name SSO, scopes openid profile email and no allowedGroups', () => {
+  const oidc = oidcOf({ ...MINIMAL, ...OIDC_ENV });
+  assert.ok(oidc, 'oidc must be set');
+  assert.deepEqual(
+    { issuer: oidc.issuer, clientId: oidc.clientId, clientSecret: oidc.clientSecret, publicUrl: oidc.publicUrl, name: oidc.name, scopes: oidc.scopes },
+    {
+      issuer: 'https://auth.home.darkstate.net/application/o/dns-dashboard/',
+      clientId: 'dns-dashboard',
+      clientSecret: OIDC_SECRET,
+      publicUrl: 'https://dns.home.darkstate.net',
+      name: 'SSO',
+      scopes: ['openid', 'profile', 'email'],
+    },
+  );
+  assert.equal('allowedGroups' in oidc, false, 'allowedGroups must be absent');
+  assert.notEqual(oidc.allowInsecureRequests, true, 'allowInsecureRequests is never set from the environment');
+
+  // Without the OIDC variables oidc is absent; PUBLIC_URL alone does not enable OIDC.
+  assert.equal(oidcOf(MINIMAL), undefined);
+  assert.equal(oidcOf({ ...MINIMAL, PUBLIC_URL: 'https://dns.home.darkstate.net' }), undefined);
+});
+
+test('AC-11: OIDC_NAME and OIDC_SCOPES are taken from env (scopes split on whitespace)', () => {
+  const oidc = oidcOf({ ...MINIMAL, ...OIDC_ENV, OIDC_NAME: 'Authentik', OIDC_SCOPES: '  openid   email groups ' });
+  assert.ok(oidc);
+  assert.equal(oidc.name, 'Authentik');
+  assert.deepEqual(oidc.scopes, ['openid', 'email', 'groups']);
+});
+
+test('AC-11: OIDC_ALLOWED_GROUPS=" admins, dns " gives ["admins","dns"]', () => {
+  assert.deepEqual(oidcOf({ ...MINIMAL, ...OIDC_ENV, OIDC_ALLOWED_GROUPS: ' admins, dns ' })?.allowedGroups, ['admins', 'dns']);
+  assert.deepEqual(oidcOf({ ...MINIMAL, ...OIDC_ENV, OIDC_ALLOWED_GROUPS: 'family' })?.allowedGroups, ['family']);
+});
+
+test('AC-11: OIDC_CLIENT_SECRET_FILE is read and trimmed', () => {
+  const { OIDC_CLIENT_SECRET: _inline, ...rest } = OIDC_ENV;
+  const oidc = oidcOf({ ...MINIMAL, ...rest, OIDC_CLIENT_SECRET_FILE: tempFile('oidc-secret-from-file-K1\n') });
+  assert.equal(oidc?.clientSecret, 'oidc-secret-from-file-K1');
+});
+
+test('AC-11: a trailing slash on PUBLIC_URL is removed', () => {
+  assert.equal(oidcOf({ ...MINIMAL, ...OIDC_ENV, PUBLIC_URL: 'https://dns.home.darkstate.net/' })?.publicUrl, 'https://dns.home.darkstate.net');
+  assert.equal(oidcOf({ ...MINIMAL, ...OIDC_ENV, PUBLIC_URL: 'http://192.168.1.20:8099/' })?.publicUrl, 'http://192.168.1.20:8099');
+});
+
+test('AC-11: only OIDC_ISSUER set is a startup error naming OIDC_CLIENT_ID, OIDC_CLIENT_SECRET and PUBLIC_URL', () => {
+  assertConfigError({ ...MINIMAL, OIDC_ISSUER: OIDC_ENV.OIDC_ISSUER }, ['OIDC_CLIENT_ID', 'OIDC_CLIENT_SECRET', 'PUBLIC_URL']);
+});
+
+test('AC-11: partial OIDC settings are startup errors naming the missing variables, never the secret', () => {
+  const { OIDC_ISSUER: _i, ...noIssuer } = OIDC_ENV;
+  assertConfigError({ ...MINIMAL, ...noIssuer }, ['OIDC_ISSUER'], [OIDC_SECRET]);
+  const { PUBLIC_URL: _p, ...noPublicUrl } = OIDC_ENV;
+  assertConfigError({ ...MINIMAL, ...noPublicUrl }, ['PUBLIC_URL'], [OIDC_SECRET]);
+  assertConfigError({ ...MINIMAL, OIDC_CLIENT_SECRET: OIDC_SECRET }, ['OIDC_ISSUER', 'OIDC_CLIENT_ID', 'PUBLIC_URL'], [OIDC_SECRET]);
+});
+
+test('AC-11: OIDC_ISSUER with http:// is a startup error naming OIDC_ISSUER', () => {
+  assertConfigError({ ...MINIMAL, ...OIDC_ENV, OIDC_ISSUER: 'http://auth.home.darkstate.net/application/o/dns-dashboard/' }, ['OIDC_ISSUER'], [OIDC_SECRET]);
+  assertConfigError({ ...MINIMAL, ...OIDC_ENV, OIDC_ISSUER: 'not a url' }, ['OIDC_ISSUER'], [OIDC_SECRET]);
+});
+
+test('AC-11: PUBLIC_URL with ftp:// is a startup error naming PUBLIC_URL', () => {
+  assertConfigError({ ...MINIMAL, ...OIDC_ENV, PUBLIC_URL: 'ftp://dns.home.darkstate.net' }, ['PUBLIC_URL'], [OIDC_SECRET]);
+});
+
+test('AC-11: OIDC_SCOPES without openid is a startup error naming OIDC_SCOPES', () => {
+  assertConfigError({ ...MINIMAL, ...OIDC_ENV, OIDC_SCOPES: 'profile email' }, ['OIDC_SCOPES'], [OIDC_SECRET]);
+});
+
+test('AC-11: no error message contains the client secret value (inline or from a file)', () => {
+  const fileSecret = 'oidc-file-secret-Leak7';
+  const broken: Env = { OIDC_ISSUER: 'http://insecure.example/', OIDC_SCOPES: 'profile', PUBLIC_URL: 'ftp://x.example' };
+  const inline = assertConfigError({ ...MINIMAL, ...OIDC_ENV, ...broken }, ['OIDC_ISSUER', 'OIDC_SCOPES', 'PUBLIC_URL'], [OIDC_SECRET]);
+  assert.ok(!inline.includes(OIDC_SECRET));
+  const { OIDC_CLIENT_SECRET: _s, ...rest } = OIDC_ENV;
+  assertConfigError(
+    { ...MINIMAL, ...rest, ...broken, OIDC_CLIENT_SECRET_FILE: tempFile(`${fileSecret}\n`) },
+    ['OIDC_ISSUER', 'OIDC_SCOPES', 'PUBLIC_URL'],
+    [fileSecret],
+  );
+  // The secret set without the other variables is named but not shown.
+  assertConfigError({ ...MINIMAL, OIDC_CLIENT_SECRET: OIDC_SECRET, OIDC_CLIENT_ID: 'dns-dashboard' }, ['OIDC_ISSUER'], [OIDC_SECRET]);
+});
