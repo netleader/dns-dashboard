@@ -442,6 +442,26 @@ test('AC-8: without a password but with serverId the stored password of that ser
   );
 });
 
+test('AC-8: without a password but with useStoredPassword the stored Sync password is used', async () => {
+  const storedSync = 'pw-sync-stored-Rt9m';
+  const sync = await fake('sync', { username: 'syncer', password: storedSync });
+  const cfg = clone(BASE);
+  cfg.sync = { url: 'http://192.0.2.30:8080', username: 'syncer', password: storedSync };
+  const s = await start(cfg);
+
+  const result = await testResult(s.app, { kind: 'sync', url: sync.url, username: 'syncer', useStoredPassword: true });
+  assert.deepEqual(result.json, { ok: true });
+  assert.ok(!result.raw.includes(storedSync));
+
+  // Control: without useStoredPassword no stored password is used, so the same request fails.
+  assertFailed(await testResult(s.app, { kind: 'sync', url: sync.url, username: 'syncer' }), [storedSync]);
+  // An explicit password wins over the stored one.
+  assertFailed(
+    await testResult(s.app, { kind: 'sync', url: sync.url, username: 'syncer', password: 'pw-typed-Zz1k', useStoredPassword: true }),
+    [storedSync, 'pw-typed-Zz1k'],
+  );
+});
+
 // ---------------------------------------------------------------- AC-9
 
 test('AC-9: saving Sync settings and an origin applies them live; removing Sync makes it not configured', async () => {

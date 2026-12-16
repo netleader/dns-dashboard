@@ -1,4 +1,5 @@
 import { Card, Empty, cx } from '../components/ui';
+import type { Overview } from '../lib/api';
 import { t } from '../lib/i18n';
 import { AdvancedConfig } from './ConfigurationAdvanced';
 import { ServersTab } from './configuration/ServersTab';
@@ -11,7 +12,7 @@ const CONFIG_TABS = [
   { id: 'advanced', label: t('config.tab.advanced') },
 ];
 
-export function ConfigurationPage({ route, go }: { route: string; go: (r: string) => void }) {
+export function ConfigurationPage({ o, route, go }: { o?: Overview | null; route: string; go: (r: string) => void }) {
   const requested = new URLSearchParams(route.split('?')[1] ?? '').get('tab');
   const active = CONFIG_TABS.find((tab) => tab.id === requested) ?? CONFIG_TABS[0];
 
@@ -37,7 +38,7 @@ export function ConfigurationPage({ route, go }: { route: string; go: (r: string
       </div>
       <div role="tabpanel" id="config-panel" aria-labelledby={`config-tab-${active.id}`}>
         {active.id === 'servers' ? (
-          <ServersTab />
+          <ServersTab o={o} />
         ) : active.id === 'signin' ? (
           <SignInTab />
         ) : (

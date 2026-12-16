@@ -68,14 +68,14 @@ function Dashboard({ onSignedOut }: { onSignedOut?: () => void }) {
           </div>
         </header>
 
-        <nav className="-mx-1 mb-6 flex gap-1 overflow-x-auto border-b border-line px-1">
+        <nav className="-mx-1 mb-6 flex gap-1 overflow-x-auto overflow-y-hidden px-1 shadow-[inset_0_-1px_0_0_var(--color-line)]">
           {NAV.map(({ id, label, icon: Icon }) => (
             <a
               key={id}
               href={`#/${id}`}
               aria-current={page === id ? 'page' : undefined}
               className={cx(
-                '-mb-px flex items-center gap-2 border-b-2 px-3 py-2.5 text-[13px] font-medium whitespace-nowrap transition-colors',
+                'flex items-center gap-2 border-b-2 px-3 py-2.5 text-[13px] font-medium whitespace-nowrap transition-colors',
                 page === id ? 'border-ink text-ink' : 'border-transparent text-ink-3 hover:text-ink-2',
               )}
             >
@@ -91,7 +91,7 @@ function Dashboard({ onSignedOut }: { onSignedOut?: () => void }) {
           {page === 'log' && <QueryLogPage o={overview} />}
           {page === 'clients' && <ClientsPage o={overview} />}
           {page === 'servers' && <ServersPage o={overview} />}
-          {page === 'configuration' && <ConfigurationPage route={route} go={go} />}
+          {page === 'configuration' && <ConfigurationPage o={overview} route={route} go={go} />}
           {page === 'settings' && <SettingsPage o={overview} route={route} go={go} />}
         </main>
       </div>

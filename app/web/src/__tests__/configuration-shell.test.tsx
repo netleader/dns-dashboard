@@ -1,4 +1,4 @@
-import { cleanup, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { App } from '../App';
 
@@ -133,7 +133,9 @@ test('AC-3: the Configuration page loads a config response without a source fiel
   expect(items).toHaveLength(2);
   expect(items[0].textContent).toContain('Alpha');
   expect(items[1].textContent).toContain('Beta');
-  const sync = screen.getByRole('form', { name: /sync/i });
+  expect(document.body.textContent).toContain('http://192.0.2.30:8080');
+  fireEvent.click(screen.getByRole('button', { name: /edit sync/i }));
+  const sync = await screen.findByRole('form', { name: /sync/i });
   expect((within(sync).getByLabelText(/^sync url/i) as HTMLInputElement).value).toBe('http://192.0.2.30:8080');
   expect((within(sync).getByLabelText(/^origin/i) as HTMLSelectElement).value).toBe('dns2');
 });
