@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import * as client from 'openid-client';
@@ -22,6 +22,20 @@ const MAX_THROTTLE_ENTRIES = 10_000;
 const INVALID_LOGIN = 'Invalid username or password';
 
 const sha256 = (value: string) => createHash('sha256').update(value, 'utf8').digest();
+
+/** Label of the fingerprint stored in sessions.json; the fingerprint is an HMAC of it under the session key. */
+const FINGERPRINT_LABEL = 'dns-dashboard-session-fingerprint';
+
+/** Identifies the credentials a session key is derived from (local account and OIDC client). */
+const credentialsKey = (auth: LocalAccount | undefined, oidc: OidcOptions | undefined): string =>
+  JSON.stringify([
+    'dns-dashboard-session-v2',
+    auth?.username ?? null,
+    auth?.password ?? auth?.passwordHash ?? null,
+    oidc?.issuer ?? null,
+    oidc?.clientId ?? null,
+    oidc?.clientSecret ?? null,
+  ]);
 
 /** Compares hashes of both values, so the comparison time does not depend on where they differ or on their length. */
 function safeEqual(a: string, b: string): boolean {
@@ -82,6 +96,8 @@ interface Session {
 class SessionStore {
   private readonly file: string;
   private readonly key: Buffer;
+  /** Identifies the key without revealing it; sessions.json is only trusted when it matches. */
+  private readonly fingerprint: string;
   /** token hash -> session */
   private readonly sessions = new Map<string, Session>();
   private lifetimeMs: number;
@@ -100,17 +116,8 @@ class SessionStore {
     this.now = now;
     this.onPersistError = onPersistError;
     this.file = join(dataDir, SESSIONS_FILE);
-    const { auth, oidc } = credentials;
-    this.key = sha256(
-      JSON.stringify([
-        'dns-dashboard-session-v2',
-        auth?.username ?? null,
-        auth?.password ?? auth?.passwordHash ?? null,
-        oidc?.issuer ?? null,
-        oidc?.clientId ?? null,
-        oidc?.clientSecret ?? null,
-      ]),
-    );
+    this.key = sha256(credentialsKey(credentials.auth, credentials.oidc));
+    this.fingerprint = createHmac('sha256', this.key).update(FINGERPRINT_LABEL, 'utf8').digest('hex');
     this.load();
   }
 
@@ -119,16 +126,23 @@ class SessionStore {
   }
 
   private load(): void {
+    let data: { fp?: unknown; sessions?: Array<{ h?: unknown; c?: unknown; u?: unknown }> };
     try {
-      const data = JSON.parse(readFileSync(this.file, 'utf8')) as { sessions?: Array<{ h?: unknown; c?: unknown; u?: unknown }> };
-      for (const s of data.sessions ?? []) {
-        // Entries without a username (written before sessions carried one) are dropped.
-        if (typeof s.h === 'string' && typeof s.c === 'number' && typeof s.u === 'string') {
-          this.sessions.set(s.h, { created: s.c, username: s.u });
-        }
-      }
+      data = JSON.parse(readFileSync(this.file, 'utf8'));
     } catch {
       // No file yet or unreadable: start without sessions.
+      return;
+    }
+    if (data.fp !== this.fingerprint) {
+      // Written under other credentials (or in an older format): none of its sessions may be revived, so drop them on disk too.
+      this.save();
+      return;
+    }
+    for (const s of data.sessions ?? []) {
+      // Entries without a username (written before sessions carried one) are dropped.
+      if (typeof s.h === 'string' && typeof s.c === 'number' && typeof s.u === 'string') {
+        this.sessions.set(s.h, { created: s.c, username: s.u });
+      }
     }
     this.prune();
   }
@@ -145,7 +159,7 @@ class SessionStore {
       mkdirSync(join(this.file, '..'), { recursive: true });
       const tmp = `${this.file}.tmp`;
       const sessions = [...this.sessions].map(([h, s]) => ({ h, c: s.created, u: s.username }));
-      writeFileSync(tmp, JSON.stringify({ version: 2, sessions }), { mode: 0o600 });
+      writeFileSync(tmp, JSON.stringify({ version: 3, fp: this.fingerprint, sessions }), { mode: 0o600 });
       renameSync(tmp, this.file);
     } catch (err) {
       if (!this.persistWarned) {
@@ -175,6 +189,12 @@ class SessionStore {
       return undefined;
     }
     return s.username;
+  }
+
+  /** Forgets all sessions, in memory and on disk. */
+  purge(): void {
+    this.sessions.clear();
+    this.save();
   }
 
   setLifetime(lifetimeMs: number): void {
@@ -230,9 +250,6 @@ class Throttle {
     this.failures.delete(ip);
   }
 }
-
-/** Identifies the local account (name and secret material) and the OIDC client, to tell whether sessions stay valid. */
-const accountKey = (auth: LocalAccount | undefined) => JSON.stringify([auth?.username ?? null, auth?.password ?? auth?.passwordHash ?? null]);
 
 function readCookie(req: FastifyRequest, name: string): string | undefined {
   const header = req.headers.cookie;
@@ -389,7 +406,10 @@ function classify(req: FastifyRequest): { isHealth: boolean; isApi: boolean; isA
 
 /** Controls of the sign-in that the rest of the app needs. */
 export interface Security {
-  /** Applies new sign-in settings without a restart. Sessions stay valid unless the local account changed. */
+  /**
+   * Applies new sign-in settings without a restart. Sessions stay valid only while the credentials (local account and
+   * OIDC client) are unchanged; otherwise, and when sign-in is switched off, they are deleted from memory and disk.
+   */
   update(next: SignInSettings): void;
   /** Signs the requester in as `username` (sets the session cookie). Needs a sign-in method to be active. */
   startSession(req: FastifyRequest, reply: FastifyReply, username: string): void;
@@ -421,20 +441,30 @@ export function registerSecurity(app: FastifyInstance, opts: SecurityOptions): S
   const now = opts.now ?? Date.now;
   const throttle = new Throttle(now);
   const sealer = new TransactionSealer();
+  const onPersistError = (err: unknown) =>
+    app.log.warn({ err }, 'Sessions cannot be persisted; they are kept in memory only and are lost on restart');
 
   const build = (settings: SignInSettings, previous?: Active): Active => {
     const { auth, oidc, sessionDays } = settings;
     const lifetimeMs = sessionDays * DAY_MS;
+    const signInOn = auth !== undefined || oidc !== undefined;
+    const keep =
+      previous?.sessions && signInOn && credentialsKey(previous.auth, previous.oidc) === credentialsKey(auth, oidc)
+        ? previous.sessions
+        : undefined;
+    // Purged before a new store is created: the new store reads the same file and must not find the old sessions.
+    if (previous?.sessions && previous.sessions !== keep) previous.sessions.purge();
     let sessions: SessionStore | undefined;
-    if (auth !== undefined || oidc !== undefined) {
-      if (previous?.sessions && accountKey(previous.auth) === accountKey(auth)) {
-        sessions = previous.sessions;
+    if (signInOn) {
+      if (keep) {
+        sessions = keep;
         sessions.setLifetime(lifetimeMs);
       } else {
-        sessions = new SessionStore(opts.dataDir, { auth, oidc }, lifetimeMs, now, (err) =>
-          app.log.warn({ err }, 'Sessions cannot be persisted; they are kept in memory only and are lost on restart'),
-        );
+        sessions = new SessionStore(opts.dataDir, { auth, oidc }, lifetimeMs, now, onPersistError);
       }
+    } else if (!previous?.sessions && existsSync(join(opts.dataDir, SESSIONS_FILE))) {
+      // Sign-in is off: a stale sessions.json from earlier credentials must not survive on disk.
+      new SessionStore(opts.dataDir, { auth, oidc }, lifetimeMs, now, onPersistError).purge();
     }
     const sameOidc = previous?.oidc !== undefined && oidc !== undefined && JSON.stringify(previous.oidc) === JSON.stringify(oidc);
     const oidcClient = oidc ? (sameOidc ? previous?.oidcClient : new OidcClient(oidc)) : undefined;
