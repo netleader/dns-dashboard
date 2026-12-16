@@ -47,6 +47,14 @@ const en = {
   'nav.clients': 'Clients',
   'nav.servers': 'Servers & sync',
   'nav.settings': 'Settings',
+  'nav.configuration': 'Configuration',
+
+  // Configuration
+  'config.tabs': 'Configuration areas',
+  'config.tab.servers': 'Servers',
+  'config.tab.signin': 'Sign-in',
+  'config.tab.advanced': 'Advanced',
+  'config.placeholder': 'This area will be configurable here soon.',
 
   // Settings
   'settings.tabs': 'Settings areas',
@@ -703,6 +711,14 @@ const de: Record<Key, string> = {
   'nav.clients': 'Clients',
   'nav.servers': 'Server & Sync',
   'nav.settings': 'Einstellungen',
+  'nav.configuration': 'Konfiguration',
+
+  // Konfiguration
+  'config.tabs': 'Konfigurationsbereiche',
+  'config.tab.servers': 'Server',
+  'config.tab.signin': 'Anmeldung',
+  'config.tab.advanced': 'Erweitert',
+  'config.placeholder': 'Dieser Bereich lässt sich hier bald konfigurieren.',
 
   'settings.tabs': 'Einstellungsbereiche',
   'settings.empty': 'Noch keine Einstellungsbereiche verfügbar.',

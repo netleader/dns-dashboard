@@ -12,6 +12,7 @@ const CLEANUP_INTERVAL_MS = 3600_000;
 /** Copies new query log entries of every server into raw.db and keeps the rollups current. */
 export class Ingestor {
   private timer?: NodeJS.Timeout;
+  private stopped = false;
   private lastCleanup = 0;
   private readonly history: History;
   private readonly poller: Poller;
@@ -24,12 +25,13 @@ export class Ingestor {
   start() {
     const run = async () => {
       await this.runOnce();
-      this.timer = setTimeout(run, this.poller.config.querylogPollInterval * 1000);
+      if (!this.stopped) this.timer = setTimeout(run, this.poller.config.querylogPollInterval * 1000);
     };
     void run();
   }
 
   stop() {
+    this.stopped = true;
     clearTimeout(this.timer);
   }
 

@@ -15,8 +15,8 @@ const US_PER_HOUR = 3_600_000_000;
  */
 export class History implements MetaStore {
   readonly db: DatabaseSync;
-  readonly rawDays: number;
-  readonly hourlyDays: number;
+  rawDays: number;
+  hourlyDays: number;
 
   constructor(dataDir: string, rawDays: number, hourlyDays: number) {
     this.rawDays = rawDays;
@@ -198,6 +198,12 @@ export class History implements MetaStore {
     this.db.prepare('DELETE FROM hourly_stats WHERE hour < ?').run(hourlyCutoff);
     this.db.prepare('DELETE FROM client_names WHERE seen < ?').run(hourlyCutoff);
     this.db.exec('PRAGMA raw.incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA raw.wal_checkpoint(TRUNCATE);');
+  }
+
+  /** Applies new retention periods without reopening the database. */
+  setRetention(rawDays: number, hourlyDays: number) {
+    this.rawDays = rawDays;
+    this.hourlyDays = hourlyDays;
   }
 
   close() {

@@ -1,10 +1,11 @@
-import { BarChart3, LayoutDashboard, ListTree, Server, Settings, Users } from 'lucide-react';
+import { BarChart3, LayoutDashboard, ListTree, Server, Settings, SlidersHorizontal, Users } from 'lucide-react';
 import { ToastProvider } from './components/bits';
 import { ProtectionControl, ServerPill, SignOutButton, SyncBadge } from './components/Header';
 import { Skeleton, cx } from './components/ui';
 import { useHashRoute, useOverview, useSession } from './lib/hooks';
 import { t } from './lib/i18n';
 import { ClientsPage } from './pages/Clients';
+import { ConfigurationPage } from './pages/Configuration';
 import { OverviewPage } from './pages/Overview';
 import { QueryLogPage } from './pages/QueryLog';
 import { ServersPage } from './pages/Servers';
@@ -19,6 +20,7 @@ const NAV = [
   { id: 'clients', label: t('nav.clients'), icon: Users },
   { id: 'servers', label: t('nav.servers'), icon: Server },
   { id: 'settings', label: t('nav.settings'), icon: Settings },
+  { id: 'configuration', label: t('nav.configuration'), icon: SlidersHorizontal },
 ];
 
 /** Waits for the session answer, then shows either the sign-in page or the dashboard. */
@@ -87,6 +89,7 @@ function Dashboard({ onSignedOut }: { onSignedOut?: () => void }) {
           {page === 'log' && <QueryLogPage o={overview} />}
           {page === 'clients' && <ClientsPage o={overview} />}
           {page === 'servers' && <ServersPage o={overview} />}
+          {page === 'configuration' && <ConfigurationPage route={route} go={go} />}
           {page === 'settings' && <SettingsPage o={overview} route={route} go={go} />}
         </main>
       </div>
