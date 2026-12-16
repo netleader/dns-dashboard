@@ -1,8 +1,15 @@
 import { ConfigError, buildApp, dataDirFrom } from './app.ts';
 import { errorMessage } from './http.ts';
+import { legacyEnvSet } from './legacy-env.ts';
 import { redactUrl } from './redact.ts';
 
 const env = process.env;
+const ignored = legacyEnvSet(env);
+if (ignored.length > 0) {
+  console.warn(
+    `Ignoring environment variables that no longer configure the dashboard: ${ignored.join(', ')}. Configure it in the web UI (first-run setup, then the Configuration page).`,
+  );
+}
 let built: Awaited<ReturnType<typeof buildApp>>;
 try {
   built = await buildApp({ env, dataDir: dataDirFrom(env) });

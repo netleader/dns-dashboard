@@ -4,52 +4,11 @@ services:
     container_name: dns-dashboard
     restart: unless-stopped
     environment:
-      DNS1_NAME: DNS1
-      DNS1_URL: https://adguard.example.com
-      DNS1_USERNAME: ${DNS1_USERNAME}
-      DNS1_PASSWORD: ${DNS1_PASSWORD}
-      DNS1_DNS_ADDRESS: 192.168.1.2
-      DNS2_NAME: DNS2
-      DNS2_URL: http://192.168.1.3:8083
-      DNS2_USERNAME: ${DNS2_USERNAME}
-      DNS2_PASSWORD: ${DNS2_PASSWORD}
-      DNS2_DNS_ADDRESS: 192.168.1.3
-      SYNC_URL: https://adguard-sync.example.com
-      SYNC_USERNAME: ${SYNC_USERNAME}
-      SYNC_PASSWORD: ${SYNC_PASSWORD}
-      ORIGIN: dns1
-      # Optional: update a Docker-installed AdGuard Home from the dashboard (e.g. Watchtower's HTTP API, see README).
-      # Same Docker host: the dashboard recreates the AdGuard container itself (see README). Also uncomment the socket
-      # volume and group_add below; the group id is the output of: stat -c '%g' /var/run/docker.sock
-      # DNS1_UPDATE_CONTAINER: adguardhome
-      # DOCKER_HOST: unix:///var/run/docker.sock
-      # Other host: webhook (DNS1_UPDATE_CONTAINER and DNS1_UPDATE_URL exclude each other).
-      # DNS1_UPDATE_URL: http://watchtower:8080/v1/update
-      # The token is a Docker secret (file ./secrets/watchtower_token); also uncomment it under secrets below.
-      # DNS1_UPDATE_TOKEN_FILE: /run/secrets/watchtower_token
-      # Release channel for servers without a working built-in update check (default shown).
-      # UPDATE_CHECK_URL: https://static.adtidy.org/adguardhome/release/version.json
-      # Optional built-in sign-in page. Leave AUTH_USERNAME empty and drop the secret when a reverse proxy
-      # already authenticates. The password is read from a Docker secret (file ./secrets/dns_dashboard_password).
-      AUTH_USERNAME: ${AUTH_USERNAME:-}
-      AUTH_PASSWORD_FILE: /run/secrets/dns_dashboard_password
-      SESSION_DAYS: 30
-      # Optional single sign-on with OpenID Connect (e.g. Authentik, see README). Redirect URI at the provider:
-      # https://dns-dashboard.example.com/api/auth/oidc/callback. The client secret is a Docker secret
-      # (file ./secrets/oidc_client_secret); also uncomment it under secrets below.
-      # PUBLIC_URL: https://dns-dashboard.example.com
-      # OIDC_ISSUER: https://auth.example.com/application/o/dns-dashboard/
-      # OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
-      # OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
-      # OIDC_NAME: Authentik
-      # OIDC_SCOPES: openid profile email
-      # OIDC_ALLOWED_GROUPS: admins,dns
-    secrets:
-      - dns_dashboard_password
-      # - watchtower_token
-      # - oidc_client_secret
+      TZ: Europe/Berlin
     volumes:
       - dns-dashboard-data:/data
+      # Optional: update a Docker-installed AdGuard Home from the dashboard (see README). Uncomment the socket
+      # mount and group_add; the group id is the output of: stat -c '%g' /var/run/docker.sock
       # - /var/run/docker.sock:/var/run/docker.sock   # root-equivalent access to this host, see README
     # group_add:
     #   - "998"   # group id of the socket
@@ -70,11 +29,3 @@ networks:
 
 volumes:
   dns-dashboard-data:
-
-secrets:
-  dns_dashboard_password:
-    file: ./secrets/dns_dashboard_password
-  # watchtower_token:
-  #   file: ./secrets/watchtower_token
-  # oidc_client_secret:
-  #   file: ./secrets/oidc_client_secret

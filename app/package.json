@@ -5,7 +5,9 @@
   "type": "module",
   "workspaces": ["server", "web"],
   "scripts": {
-    "dev:server": "npm run dev -w server",
+    "dev": "npm run dev:server",
+    "dev:server": "DATA_DIR=${DATA_DIR:-$PWD/.data} npm run dev -w server",
+    "dev:seed": "node dev/seed.ts",
     "dev:web": "npm run dev -w web",
     "mock": "node dev/mock-adguard.ts",
     "build": "npm run build -w web",
