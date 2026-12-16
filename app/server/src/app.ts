@@ -28,6 +28,8 @@ export interface BuildAppOptions {
   /** Start the poller and ingestor timers (default true). Without it nothing touches the network. */
   start?: boolean;
   version?: string;
+  /** Clock in ms since the epoch used by sign-in (sessions and the brute-force throttle); defaults to Date.now. */
+  now?: () => number;
 }
 
 export interface BuiltApp {
@@ -206,7 +208,7 @@ export async function buildApp(opts: BuildAppOptions): Promise<BuiltApp> {
     },
   });
   registerHealth(app, { version });
-  const security = registerSecurity(app, { ...signInOf(config), dataDir, setupRequired: () => setupPending });
+  const security = registerSecurity(app, { ...signInOf(config), dataDir, setupRequired: () => setupPending, now: opts.now });
   if (run) {
     if (setupPending) {
       console.warn('Setup required: open the dashboard in a browser to create the local account. Whoever finishes the setup first owns the dashboard.');
@@ -293,6 +295,7 @@ export async function buildApp(opts: BuildAppOptions): Promise<BuiltApp> {
       security.update(signInOf(graph.config));
     },
     startSession: (req, reply, username) => security.startSession(req, reply, username),
+    throttle: { retryAfter: security.retryAfter, fail: security.fail, reset: security.reset },
   });
 
   registerSetupRoutes(app, {

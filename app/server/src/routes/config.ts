@@ -17,6 +17,12 @@ interface Deps {
   startSession: (req: FastifyRequest, reply: FastifyReply, username: string) => void;
   /** A reason while the configuration must not be changed (update or rollout running). */
   busy: () => string | undefined;
+  /** The brute-force throttle shared with sign-in, per client address. */
+  throttle: {
+    retryAfter: (ip: string) => number;
+    fail: (ip: string) => void;
+    reset: (ip: string) => void;
+  };
 }
 
 /** Checks a connection with the given credentials; the answer never contains secrets. */
@@ -235,7 +241,12 @@ export function registerConfigRoutes(app: FastifyInstance, d: Deps) {
     const account = base.auth;
     const errors: ConfigProblem[] = [];
 
+    if (account) {
+      const wait = d.throttle.retryAfter(req.ip);
+      if (wait > 0) return reply.code(429).header('Retry-After', String(wait)).send({ error: 'Too many failed attempts' });
+    }
     if (account && (typeof currentPassword !== 'string' || !(await accountPasswordOk(account, currentPassword)))) {
+      d.throttle.fail(req.ip);
       errors.push({ path: 'currentPassword', message: 'The current password is not correct' });
     }
     if (username !== undefined && (typeof username !== 'string' || username.trim() === '')) {
@@ -256,6 +267,7 @@ export function registerConfigRoutes(app: FastifyInstance, d: Deps) {
     const plain = typeof newPassword === 'string' ? newPassword : (currentPassword as string);
     const next = { ...base, authMode: authModeOf(base), auth: { username: name, passwordHash: await hashPassword(plain) } };
     if (!(await applyOrFail(next, reply))) return reply;
+    d.throttle.reset(req.ip);
     if (activeSignIn(d.current().config).auth) d.startSession(req, reply, name);
     return { ok: true, username: name };
   });
