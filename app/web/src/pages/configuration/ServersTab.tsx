@@ -27,7 +27,6 @@ interface SyncDoc {
   passwordSet: boolean;
 }
 interface ConfigDoc {
-  source: 'store';
   servers: ServerDoc[];
   sync?: SyncDoc;
   origin: string;

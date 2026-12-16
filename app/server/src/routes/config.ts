@@ -7,10 +7,8 @@ import { MIN_PASSWORD_LENGTH, accountPasswordOk, hashPassword } from '../passwor
 
 const DOCKER_TEST_TIMEOUT_MS = 5_000;
 
-export type ConfigSource = 'store';
-
 interface Deps {
-  current: () => { source: ConfigSource; config: StoredConfig };
+  current: () => StoredConfig;
   /** Saves and applies a validated configuration; rejects when it cannot be applied (nothing is saved then). */
   apply: (config: StoredConfig) => Promise<void>;
   /** Signs the requester in as `username` with a fresh session cookie. */
@@ -81,10 +79,9 @@ type NestedKind = keyof typeof NESTED_KEYS;
 const URL_FIELDS = new Set(['url', 'updateUrl', 'publicUrl']);
 
 /** The configuration as the API shows it: secrets are replaced by `<field>Set` flags. */
-export function publicConfig(source: ConfigSource, cfg: StoredConfig) {
+export function publicConfig(cfg: StoredConfig) {
   const { servers, sync, auth, oidc, ...rest } = cfg;
   return {
-    source,
     ...rest,
     defaults: ADVANCED_DEFAULTS,
     servers: servers.map(({ password, updateToken, ...s }) => ({ ...s, passwordSet: present(password), updateTokenSet: present(updateToken) })),
@@ -197,14 +194,13 @@ export function registerConfigRoutes(app: FastifyInstance, d: Deps) {
     const username = typeof b.username === 'string' && b.username !== '' ? b.username : undefined;
     let password = typeof b.password === 'string' && b.password !== '' ? b.password : undefined;
     if (password === undefined && typeof b.serverId === 'string') {
-      password = d.current().config.servers.find((s) => s.id === b.serverId)?.password;
+      password = d.current().servers.find((s) => s.id === b.serverId)?.password;
     }
     return checkConnection(b.kind, b.url, username, password);
   });
 
   app.get('/api/config', async () => {
-    const { source, config } = d.current();
-    return publicConfig(source, config);
+    return publicConfig(d.current());
   });
 
   /** Applies a configuration; the cause of a failure may mention configured values, so only a fixed text is logged. */
@@ -222,22 +218,21 @@ export function registerConfigRoutes(app: FastifyInstance, d: Deps) {
   app.patch('/api/config', async (req, reply) => {
     const busy = d.busy();
     if (busy) return reply.code(409).send({ errors: [{ path: '', message: busy }] });
-    const { config: base } = d.current();
+    const base = d.current();
     const { config, errors } = mergePatch(base, req.body);
     // A configuration without servers (right after the first-run setup) may keep none until servers are added.
     const noServersYet = base.servers.length === 0 && isObject(req.body) && !('servers' in req.body);
     errors.push(...validateConfig(config, { allowNoServers: noServersYet }));
     if (errors.length > 0) return reply.code(400).send({ errors });
     if (!(await applyOrFail(config as StoredConfig, reply))) return reply;
-    const { source, config: applied } = d.current();
-    return publicConfig(source, applied);
+    return publicConfig(d.current());
   });
 
   // Changing the local account: needs the current password (unless there is no account yet) and signs out all other sessions.
   app.post('/api/config/account', async (req, reply) => {
     const body = isObject(req.body) ? req.body : {};
     const { currentPassword, username, newPassword } = body;
-    const { config: base } = d.current();
+    const base = d.current();
     const account = base.auth;
     const errors: ConfigProblem[] = [];
 
@@ -268,7 +263,7 @@ export function registerConfigRoutes(app: FastifyInstance, d: Deps) {
     const next = { ...base, authMode: authModeOf(base), auth: { username: name, passwordHash: await hashPassword(plain) } };
     if (!(await applyOrFail(next, reply))) return reply;
     d.throttle.reset(req.ip);
-    if (activeSignIn(d.current().config).auth) d.startSession(req, reply, name);
+    if (activeSignIn(d.current()).auth) d.startSession(req, reply, name);
     return { ok: true, username: name };
   });
 }
