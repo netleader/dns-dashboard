@@ -14,11 +14,11 @@ import { ConfigStore, type StoredConfig } from '../src/config-store.ts';
 //     buildApp(opts: { env: NodeJS.ProcessEnv; dataDir: string; start?: boolean; version?: string })
 //       : Promise<{ app: FastifyInstance; close(): Promise<void> }>
 //     Builds the whole service graph (store, history, poller, updater, rollout, overview, security, API routes)
-//     without listening. While <dataDir>/config.db holds no configuration it runs from loadConfig(env) exactly as
-//     today; otherwise from the store and env (apart from DATA_DIR/PORT) is ignored, even if invalid.
+//     without listening. It runs from <dataDir>/config.db; the environment (apart from DATA_DIR/PORT) is ignored,
+//     even if invalid. Since #63 an empty store means setup mode, also when old variables such as DNS1_URL are set.
 //     start (default true) starts poller/ingestor timers; these tests pass false, so nothing touches the network.
 //     close() stops timers and closes Fastify, the history DB and the store.
-//   GET /api/config  -> 200 { source: 'store' | 'environment', ...effective config }, secrets replaced by flags:
+//   GET /api/config  -> 200 { source: 'store', ...effective config }, secrets replaced by flags:
 //     servers[i].passwordSet, servers[i].updateTokenSet, sync.passwordSet, auth.passwordSet, oidc.clientSecretSet.
 //     No `password`, `updateToken` or `clientSecret` key and no secret value anywhere in the response.
 //   PATCH /api/config (partial config) -> 200 with the same shape as GET (source 'store'), saved to the store and
@@ -267,7 +267,7 @@ const GAMMA: Listed = { id: 'dns3', name: 'Gamma', url: 'http://192.0.2.13' };
 
 // ---------------------------------------------------------------- AC-4
 
-test('AC-4: with an empty store the app runs from the environment and reports source "environment"', async () => {
+test('AC-4: with an empty store the environment is ignored: setup mode, nothing imported (#63)', async () => {
   const s = await start({
     env: {
       DNS1_URL: 'http://192.0.2.21/',
@@ -278,20 +278,12 @@ test('AC-4: with an empty store the app runs from the environment and reports so
       POLL_INTERVAL: '25',
     },
   });
-  const cfg = await getConfig(s.app);
-  assert.equal(cfg.source, 'environment');
-  assert.deepEqual(listed(cfg.servers), [
-    { id: 'dns1', name: 'Env One', url: 'http://192.0.2.21' },
-    { id: 'dns2', name: 'DNS2', url: 'http://192.0.2.22' },
-  ]);
-  assert.equal(cfg.servers[0].username, 'envadmin');
-  assert.equal(cfg.servers[0].passwordSet, true);
-  assert.equal(cfg.pollInterval, 25);
-  assertNoSecrets(JSON.stringify(cfg), ['pw-env-Tt5k']);
-
-  // It really runs from the environment.
-  assert.deepEqual(await serversRoute(s.app), listed(cfg.servers));
-  assert.deepEqual(await overviewRoute(s.app), listed(cfg.servers));
+  const setup = await s.app.inject({ method: 'GET', url: '/api/setup' });
+  assert.deepEqual(jsonOf(setup), { setupRequired: true });
+  const cfg = await s.app.inject({ method: 'GET', url: '/api/config' });
+  assert.equal(cfg.statusCode, 503, cfg.body);
+  assert.deepEqual(jsonOf(cfg), { setupRequired: true });
+  assert.ok(!cfg.body.includes('pw-env-Tt5k'));
 
   // Hard cut: the environment is not imported into the store.
   await s.close();
@@ -544,16 +536,4 @@ test('AC-10: with OIDC-only sign-in from the store, /api/config without a sessio
   assert.equal((await s.app.inject({ method: 'GET', url: '/api/config' })).statusCode, 401);
   assert.equal((await patchConfig(s.app, { pollInterval: 20 })).statusCode, 401);
   assert.equal(stored(s.dir)!.pollInterval, 10);
-});
-
-test('AC-10: with sign-in from the environment, /api/config without valid credentials answers 401', async () => {
-  const s = await start({
-    env: { DNS1_URL: 'http://192.0.2.21', AUTH_USERNAME: AUTH.username, AUTH_PASSWORD: AUTH.password },
-  });
-  assert.equal((await s.app.inject({ method: 'GET', url: '/api/config' })).statusCode, 401);
-  assert.equal((await patchConfig(s.app, { pollInterval: 20 })).statusCode, 401);
-  const wrong = { authorization: basic(AUTH.username, 'wrong-password') };
-  assert.equal((await s.app.inject({ method: 'GET', url: '/api/config', headers: wrong })).statusCode, 401);
-  assert.equal(stored(s.dir), undefined);
-  assert.equal((await getConfig(s.app, AS_ADMIN)).source, 'environment');
 });

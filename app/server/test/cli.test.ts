@@ -12,13 +12,15 @@ import { ConfigStore, type StoredConfig } from '../src/config-store.ts';
 // Ticket #61, AC-9: password recovery on the command line.
 // Interface used here (decisions recorded on the ticket):
 //   `node server/src/cli.ts reset-password`, run from the app directory (as `docker exec -it dns-dashboard node
-//   server/src/cli.ts reset-password` does), finds the data dir like the server (DATA_DIR / DATA_DIR_FILE).
+//   server/src/cli.ts reset-password` does), finds the data dir like the server (DATA_DIR, default ./.data).
 //   It sets a new random password for the local account (creating the account with username "admin" if missing),
 //   turns mode 'none' into 'local' and 'oidc' into 'local+oidc', stores only a scrypt hash, exits with 0 and prints
 //   the credentials once on stdout, one per line:
 //     Username: <username>
 //     New password: <password>
 //   The new password takes effect when the app (re)starts on that data dir.
+//   Ticket #63: with an empty store it fails (exit code != 0) and tells the user to run the setup in the browser,
+//   also when old variables such as DNS1_URL are set: the environment is never copied into the store.
 
 type Res = LightMyRequestResponse;
 type Json = Record<string, any>;
@@ -189,4 +191,30 @@ test('AC-9: with OIDC only, reset-password enables the local account next to OID
   const app = await start(dir);
   assert.deepEqual((await sessionOf(app)).methods, { password: true, oidc: { name: 'Authentik' } });
   assert.equal((await login(app, 'admin', password)).statusCode, 200);
+});
+
+// ---------------------------------------------------------------- #63
+
+test('AC-1: with an empty store and DNS1_URL set, reset-password fails and points to the setup (no copy of the environment)', () => {
+  const dir = tempDir();
+  const child = spawnSync(process.execPath, ['server/src/cli.ts', 'reset-password'], {
+    cwd: APP_DIR,
+    env: {
+      PATH: process.env.PATH ?? '',
+      DATA_DIR: dir,
+      DNS1_URL: 'http://192.0.2.10',
+      DNS1_USERNAME: 'legacy-admin',
+      DNS1_PASSWORD: 'legacy-dns1-pw-Hq83',
+      AUTH_USERNAME: 'legacy-user',
+      AUTH_PASSWORD: 'some-secret-value-Vb27',
+    },
+    encoding: 'utf8',
+    timeout: 60_000,
+  });
+  const output = `${child.stdout ?? ''}${child.stderr ?? ''}`;
+  assert.notEqual(child.status, 0, `reset-password must fail without a stored configuration: ${output}`);
+  assert.match(child.stderr, /setup/i, `the message tells the user to run the setup: ${output}`);
+  assert.doesNotMatch(child.stdout, /^New password:/m, 'no password is set or printed');
+  assert.ok(!output.includes('some-secret-value-Vb27') && !output.includes('legacy-dns1-pw-Hq83'), 'no value is echoed');
+  assert.equal(stored(dir), undefined, 'nothing is written into the store');
 });

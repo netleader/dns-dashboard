@@ -25,8 +25,7 @@ import { normalizeItem } from '../src/querylog.ts';
 //     An absent option means "default". A stored config with only servers + origin is valid.
 //   buildApp(...).config() returns the effective AppConfig: absent options are filled with their defaults.
 //   GET /api/config and the PATCH answer: an advanced option that is not stored is ABSENT from the body; the body
-//     always has `defaults: { <each of the 9 options>: <default value> }`. With source 'environment' the values come
-//     from loadConfig(env) as before (all present).
+//     always has `defaults: { <each of the 9 options>: <default value> }`. (The environment fallback is gone since #63.)
 //   PATCH /api/config { <option>: null } removes the option from the stored config; the default applies live.
 //     Invalid values -> 400 { errors: [{ path, message }] } with exactly the offending field path(s), nothing saved.
 //   Live apply: poll interval on the running poller, log level on app.log immediately, retention at the next prune
@@ -305,16 +304,6 @@ test('AC-1: GET /api/config omits unset advanced options and reports every defau
   assert.equal(effective.dnsProbeInterval, 60);
   assert.equal(effective.updateCheckUrl, DEFAULT_UPDATE_CHECK_URL);
   assert.equal(effective.dockerHost, DEFAULT_DOCKER_HOST);
-});
-
-test('AC-1: with an empty store the environment values are shown and the defaults are reported as well', async () => {
-  const s = await start({ env: { DNS1_URL: 'http://192.0.2.21', POLL_INTERVAL: '25', LOG_LEVEL: 'info' } });
-  const cfg = await getConfig(s.app);
-  assert.equal(cfg.source, 'environment');
-  assert.equal(cfg.pollInterval, 25);
-  assert.equal(cfg.logLevel, 'info');
-  assert.equal(cfg.historyRawDays, 7);
-  assert.deepEqual(cfg.defaults, DEFAULTS);
 });
 
 // ---------------------------------------------------------------- AC-2
