@@ -147,6 +147,44 @@ export interface AuthSession {
   methods: AuthMethods;
 }
 
+/** `GET api/config` as far as the Sign-in tab uses it; secrets are never part of it. */
+export interface SignInConfig {
+  authMode: 'local' | 'oidc' | 'local+oidc' | 'none';
+  auth?: { username: string; passwordSet: boolean };
+  sessionDays?: number;
+  oidc?: {
+    issuer?: string;
+    clientId?: string;
+    clientSecretSet?: boolean;
+    publicUrl?: string;
+    name?: string;
+    scopes?: string[];
+    allowedGroups?: string[];
+  };
+}
+
+/** One problem of a rejected request (`{ errors: [...] }` of the config and setup endpoints). */
+export interface FieldError {
+  path: string;
+  message: string;
+}
+
+/** The field errors of a rejected request, or an empty list. */
+export function fieldErrors(err: unknown): FieldError[] {
+  const errors = err instanceof ApiError ? (err.data as { errors?: unknown } | undefined)?.errors : undefined;
+  return Array.isArray(errors) ? (errors as FieldError[]) : [];
+}
+
+/** True when the server answered 503 `{ setupRequired: true }`: the first-run setup is pending. */
+export function isSetupGate(err: unknown): boolean {
+  if (!(err instanceof ApiError) || err.status !== 503) return false;
+  try {
+    return (JSON.parse(err.message) as { setupRequired?: unknown }).setupRequired === true;
+  } catch {
+    return false;
+  }
+}
+
 /** Starts the OIDC sign-in (a full page navigation, relative like the other API paths). */
 export const OIDC_START_PATH = 'api/auth/oidc/start';
 

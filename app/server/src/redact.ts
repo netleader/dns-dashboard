@@ -10,3 +10,8 @@ export function redactUrl(url: string): string {
     return url.replace(/\/\/[^/@\s]*@/, '//');
   }
 }
+
+/** Removes the values of the OIDC `code` and `state` query parameters from a request URL so it can be logged. */
+export function redactQuery(url: string): string {
+  return url.replace(/([?&](?:code|state)=)[^&#]*/gi, '$1[redacted]');
+}

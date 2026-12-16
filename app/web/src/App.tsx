@@ -10,6 +10,7 @@ import { OverviewPage } from './pages/Overview';
 import { QueryLogPage } from './pages/QueryLog';
 import { ServersPage } from './pages/Servers';
 import { SettingsPage } from './pages/Settings';
+import { SetupPage } from './pages/Setup';
 import { SessionLoading, SignInPage } from './pages/SignIn';
 import { StatisticsPage } from './pages/Statistics';
 
@@ -25,7 +26,8 @@ const NAV = [
 
 /** Waits for the session answer, then shows either the sign-in page or the dashboard. */
 export function App() {
-  const { session, signedIn, signedOut } = useSession();
+  const { session, setupRequired, reload, signedIn, signedOut } = useSession();
+  if (setupRequired) return <SetupPage onDone={reload} />;
   if (!session) return <SessionLoading />;
   if (session.authRequired && !session.authenticated) return <SignInPage methods={session.methods} onSignedIn={signedIn} />;
   return <Dashboard onSignedOut={session.authRequired ? signedOut : undefined} />;

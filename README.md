@@ -95,6 +95,18 @@ The dashboard can pause protection and write allow and block rules on all your D
 - **Cross-site protection:** state-changing requests with `Sec-Fetch-Site: cross-site` or `same-site` are rejected with 403.
 - **`GET /healthz`** returns `{"status":"ok","version":"…"}` without authentication. It only reports that the process is alive, independent of AdGuard Home. The image uses it for its `HEALTHCHECK`.
 
+### Sign-in in the web UI and first-run setup
+
+Sign-in is configured under **Configuration → Sign-in**; changes apply immediately, without a restart.
+
+- **First run:** a dashboard with an empty `DATA_DIR` and no `DNS1_URL` shows a setup page instead of the dashboard. The first visitor chooses a local account (username and a password of at least 12 characters) or "reverse proxy authenticates", and lands on Configuration → Servers. **Whoever finishes the setup first owns the dashboard**, so complete it right after starting the container. Until then every API route except `/healthz` answers `503 {"setupRequired":true}`. A dashboard that runs from `DNS1_URL` and the other environment variables keeps doing so and shows no setup page.
+- **Modes:** local account, local account + OIDC, OIDC only, or reverse proxy authenticates (no sign-in in the dashboard; the tab shows a warning). Switching to "reverse proxy" or "OIDC only" asks for an inline confirmation because it can lock you out.
+- **Local account:** the password is stored only as a scrypt hash in `config.db`. Changing the username or password needs the current password and signs out all other sessions. Basic Auth for API clients keeps working against this account.
+- **OIDC:** issuer (https), client ID, client secret (write-only, never shown again), public URL, button label, scopes (must contain `openid`) and allowed groups. The tab shows the redirect URI `<public URL>/api/auth/oidc/callback` with a copy button. A list of allowed groups without a real entry is rejected instead of allowing everyone.
+- **Session lifetime:** 1 to 365 days (default 30) for new sign-ins.
+- **Recovery:** if you are locked out, run `docker exec -it dns-dashboard node server/src/cli.ts reset-password`. It sets a new random password for the local account (creating the account `admin` if there is none, and switching mode "reverse proxy" to "local account") and prints it once. Then restart the container (`docker restart dns-dashboard`): the running dashboard only reads the new password on start, and saving settings in the UI before the restart would overwrite it.
+- The `code` and `state` values of the OIDC callback are removed from the request log.
+
 ## Notes
 
 - **DNS probe:** the dashboard regularly resolves `DNS_PROBE_DOMAIN` directly on port 53 (`DNS_PROBE_INTERVAL`). These queries appear in the query log. To hide them, add a client for the Docker host's IP in AdGuard Home and enable "Ignore in query log" and "Ignore in statistics".

@@ -1,8 +1,9 @@
-import type { FastifyInstance } from 'fastify';
-import { ADVANCED_DEFAULTS, DEFAULT_COLORS, isValidDockerHost } from '../config.ts';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { ADVANCED_DEFAULTS, DEFAULT_COLORS, DEFAULT_OIDC_NAME, activeSignIn, authModeOf, isValidDockerHost } from '../config.ts';
 import { DockerClient } from '../docker.ts';
 import { HttpError, basicAuth, errorMessage, request } from '../http.ts';
 import { type ConfigProblem, type StoredConfig, nextServerId, validateConfig } from '../config-store.ts';
+import { MIN_PASSWORD_LENGTH, accountPasswordOk, hashPassword } from '../password.ts';
 
 const DOCKER_TEST_TIMEOUT_MS = 5_000;
 
@@ -10,8 +11,10 @@ export type ConfigSource = 'store' | 'environment';
 
 interface Deps {
   current: () => { source: ConfigSource; config: StoredConfig };
-  /** Saves and applies a validated configuration. */
-  apply: (config: StoredConfig) => void;
+  /** Saves and applies a validated configuration; rejects when it cannot be applied (nothing is saved then). */
+  apply: (config: StoredConfig) => Promise<void>;
+  /** Signs the requester in as `username` with a fresh session cookie. */
+  startSession: (req: FastifyRequest, reply: FastifyReply, username: string) => void;
   /** A reason while the configuration must not be changed (update or rollout running). */
   busy: () => string | undefined;
 }
@@ -55,7 +58,7 @@ const TOP_LEVEL_KEYS = [
   'dnsProbeDomain',
   'dnsProbeInterval',
   'updateCheckUrl',
-  'auth',
+  'authMode',
   'oidc',
   'sessionDays',
   'logLevel',
@@ -66,7 +69,6 @@ const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const NESTED_KEYS = {
   server: ['id', 'name', 'url', 'username', 'password', 'color', 'dnsAddress', 'updateUrl', 'updateToken', 'updateContainer'],
   sync: ['url', 'username', 'password'],
-  auth: ['username', 'password'],
   oidc: ['issuer', 'clientId', 'clientSecret', 'publicUrl', 'name', 'scopes', 'allowedGroups'],
 };
 type NestedKind = keyof typeof NESTED_KEYS;
@@ -81,7 +83,8 @@ export function publicConfig(source: ConfigSource, cfg: StoredConfig) {
     defaults: ADVANCED_DEFAULTS,
     servers: servers.map(({ password, updateToken, ...s }) => ({ ...s, passwordSet: present(password), updateTokenSet: present(updateToken) })),
     ...(sync ? { sync: (({ password, ...s }) => ({ ...s, passwordSet: present(password) }))(sync) } : {}),
-    ...(auth ? { auth: (({ password, ...a }) => ({ ...a, passwordSet: present(password) }))(auth) } : {}),
+    authMode: authModeOf(cfg),
+    ...(auth ? { auth: { username: auth.username, passwordSet: present(auth.password) || present(auth.passwordHash) } } : {}),
     ...(oidc ? { oidc: (({ clientSecret, ...o }) => ({ ...o, clientSecretSet: present(clientSecret) }))(oidc) } : {}),
   };
 }
@@ -105,19 +108,31 @@ export function mergePatch(current: StoredConfig, patch: unknown): { config: unk
   const errors: ConfigProblem[] = [];
   if (!isObject(patch)) return { config: current, errors: [{ path: '', message: 'The request body must be a JSON object' }] };
   for (const key of Object.keys(patch)) {
-    if (FORBIDDEN_KEYS.has(key) || !TOP_LEVEL_KEYS.includes(key)) errors.push({ path: key, message: 'Unknown setting' });
+    if (key === 'auth') errors.push({ path: 'auth', message: 'The local account is changed with POST /api/config/account' });
+    else if (FORBIDDEN_KEYS.has(key) || !TOP_LEVEL_KEYS.includes(key)) errors.push({ path: key, message: 'Unknown setting' });
   }
 
-  const merged: Obj = { ...(current as unknown as Obj) };
+  const merged: Obj = { ...(current as unknown as Obj), authMode: authModeOf(current) };
   for (const key of TOP_LEVEL_KEYS) {
     if (key === 'servers' || !(key in patch)) continue;
     const value = patch[key];
     if (value === undefined) continue;
     if (value === null) delete merged[key];
-    else if (isObject(value) && (key === 'sync' || key === 'auth' || key === 'oidc')) {
+    else if (isObject(value) && (key === 'sync' || key === 'oidc')) {
       merged[key] = mergeObject(isObject(merged[key]) ? (merged[key] as Obj) : undefined, value, key, key, errors);
     }
     else merged[key] = value;
+  }
+
+  if (isObject(merged.oidc)) {
+    const oidc: Obj = { ...merged.oidc };
+    if (oidc.name === undefined) oidc.name = DEFAULT_OIDC_NAME;
+    // Blank entries are dropped as long as a real group remains; a list of blanks only is reported by validateConfig.
+    if (Array.isArray(oidc.allowedGroups) && oidc.allowedGroups.every((g) => typeof g === 'string')) {
+      const real = (oidc.allowedGroups as string[]).map((g) => g.trim()).filter((g) => g !== '');
+      if (real.length > 0) oidc.allowedGroups = real;
+    }
+    merged.oidc = oidc;
   }
 
   if (patch.servers !== undefined) {
@@ -186,21 +201,62 @@ export function registerConfigRoutes(app: FastifyInstance, d: Deps) {
     return publicConfig(source, config);
   });
 
+  /** Applies a configuration; the cause of a failure may mention configured values, so only a fixed text is logged. */
+  const applyOrFail = async (config: StoredConfig, reply: FastifyReply): Promise<boolean> => {
+    try {
+      await d.apply(config);
+      return true;
+    } catch {
+      app.log.error('Applying the configuration failed; the previous configuration is still active');
+      reply.code(500).send({ error: 'The configuration could not be applied; the previous configuration is still active' });
+      return false;
+    }
+  };
+
   app.patch('/api/config', async (req, reply) => {
     const busy = d.busy();
     if (busy) return reply.code(409).send({ errors: [{ path: '', message: busy }] });
     const { config: base } = d.current();
     const { config, errors } = mergePatch(base, req.body);
-    errors.push(...validateConfig(config));
+    // A configuration without servers (right after the first-run setup) may keep none until servers are added.
+    const noServersYet = base.servers.length === 0 && isObject(req.body) && !('servers' in req.body);
+    errors.push(...validateConfig(config, { allowNoServers: noServersYet }));
     if (errors.length > 0) return reply.code(400).send({ errors });
-    try {
-      d.apply(config as StoredConfig);
-    } catch {
-      // The cause may mention configured values, so it is not returned; only a fixed message is logged.
-      app.log.error('Applying the configuration failed; the previous configuration is still active');
-      return reply.code(500).send({ error: 'The configuration could not be applied; the previous configuration is still active' });
-    }
+    if (!(await applyOrFail(config as StoredConfig, reply))) return reply;
     const { source, config: applied } = d.current();
     return publicConfig(source, applied);
+  });
+
+  // Changing the local account: needs the current password (unless there is no account yet) and signs out all other sessions.
+  app.post('/api/config/account', async (req, reply) => {
+    const body = isObject(req.body) ? req.body : {};
+    const { currentPassword, username, newPassword } = body;
+    const { config: base } = d.current();
+    const account = base.auth;
+    const errors: ConfigProblem[] = [];
+
+    if (account && (typeof currentPassword !== 'string' || !(await accountPasswordOk(account, currentPassword)))) {
+      errors.push({ path: 'currentPassword', message: 'The current password is not correct' });
+    }
+    if (username !== undefined && (typeof username !== 'string' || username.trim() === '')) {
+      errors.push({ path: 'username', message: 'Must be a non-empty text' });
+    }
+    if (newPassword !== undefined && (typeof newPassword !== 'string' || newPassword.length < MIN_PASSWORD_LENGTH)) {
+      errors.push({ path: 'newPassword', message: `Must have at least ${MIN_PASSWORD_LENGTH} characters` });
+    }
+    if (!account) {
+      if (username === undefined) errors.push({ path: 'username', message: 'A username is required' });
+      if (newPassword === undefined) errors.push({ path: 'newPassword', message: 'A password is required' });
+    } else if (username === undefined && newPassword === undefined) {
+      errors.push({ path: 'newPassword', message: 'Nothing to change' });
+    }
+    if (errors.length > 0) return reply.code(400).send({ errors });
+
+    const name = typeof username === 'string' ? username.trim() : account!.username;
+    const plain = typeof newPassword === 'string' ? newPassword : (currentPassword as string);
+    const next = { ...base, authMode: authModeOf(base), auth: { username: name, passwordHash: await hashPassword(plain) } };
+    if (!(await applyOrFail(next, reply))) return reply;
+    if (activeSignIn(d.current().config).auth) d.startSession(req, reply, name);
+    return { ok: true, username: name };
   });
 }

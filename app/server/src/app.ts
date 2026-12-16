@@ -2,7 +2,7 @@ import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Fastify, { type FastifyInstance } from 'fastify';
-import { type AppConfig, DEFAULT_DOCKER_HOST, DEFAULT_SESSION_DAYS, loadConfig, withDefaults } from './config.ts';
+import { type AppConfig, DEFAULT_DOCKER_HOST, DEFAULT_SESSION_DAYS, type LocalAccount, activeSignIn, emptyConfig, loadConfig, withDefaults } from './config.ts';
 import { ConfigStore, type StoredConfig } from './config-store.ts';
 import { DockerClient } from './docker.ts';
 import { History } from './db/history.ts';
@@ -12,11 +12,13 @@ import { registerHealth } from './health.ts';
 import { errorMessage } from './http.ts';
 import { type Overview, OverviewBuilder } from './overview.ts';
 import { Poller } from './poller.ts';
-import { redactUrl } from './redact.ts';
+import { hashedAccount } from './password.ts';
+import { redactQuery, redactUrl } from './redact.ts';
 import { Rollout } from './rollout.ts';
 import { registerApi } from './routes/api.ts';
 import { type ConfigSource, registerConfigRoutes } from './routes/config.ts';
-import { registerSecurity } from './security.ts';
+import { registerSetupRoutes } from './routes/setup.ts';
+import { type SignInSettings, registerSecurity } from './security.ts';
 import { registerStatic } from './static.ts';
 import { Updater } from './update.ts';
 
@@ -68,6 +70,34 @@ export function dataDirFrom(env: NodeJS.ProcessEnv): string {
   return './.data';
 }
 
+/** True when the environment names no server (DNS1_URL / DNS1_URL_FILE unset): then an empty store means a first run. */
+function environmentHasNoServer(env: NodeJS.ProcessEnv): boolean {
+  return !env.DNS1_URL?.trim() && !env.DNS1_URL_FILE?.trim();
+}
+
+/** Key order independent JSON, to compare configurations. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/** The part of a configuration that needs no rebuild of the service graph when it changes. */
+function withoutSignIn(config: AppConfig): unknown {
+  const { authMode: _mode, auth: _auth, oidc: _oidc, sessionDays: _days, ...rest } = config;
+  return rest;
+}
+
+const signInOf = (config: AppConfig): SignInSettings => ({
+  ...activeSignIn(config),
+  sessionDays: config.sessionDays ?? DEFAULT_SESSION_DAYS,
+});
+
 function portFrom(env: NodeJS.ProcessEnv): number {
   const n = Number(env.PORT?.trim());
   return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 8099;
@@ -93,12 +123,19 @@ export async function buildApp(opts: BuildAppOptions): Promise<BuiltApp> {
   let config: AppConfig;
   /** What the configuration page shows and patches: the stored document (advanced options only when set). */
   let shown: StoredConfig;
+  /** First run: nothing stored and nothing in the environment; the first visitor decides how sign-in works. */
+  let setupPending = false;
   try {
     const stored = store.get();
     if (stored) {
       source = 'store';
       shown = stored;
       config = { ...withDefaults(stored), dataDir, port: portFrom(env) };
+    } else if (environmentHasNoServer(env)) {
+      source = 'store';
+      setupPending = true;
+      shown = emptyConfig();
+      config = { ...withDefaults(shown), dataDir, port: portFrom(env) };
     } else {
       source = 'environment';
       config = { ...loadConfig(env), dataDir };
@@ -178,24 +215,36 @@ export async function buildApp(opts: BuildAppOptions): Promise<BuiltApp> {
   graph = createGraph(config);
   overview = graph.builder.build();
 
-  const app = Fastify({ logger: { level: config.logLevel } });
-  registerHealth(app, { version });
-  registerSecurity(app, {
-    auth: config.auth,
-    oidc: config.oidc,
-    dataDir,
-    sessionDays: config.sessionDays ?? DEFAULT_SESSION_DAYS,
+  const app = Fastify({
+    logger: {
+      level: config.logLevel,
+      serializers: {
+        // The OIDC callback URL carries the authorization code and state.
+        req: (req) => ({
+          method: req.method,
+          url: redactQuery(req.url ?? ''),
+          host: req.host,
+          remoteAddress: req.ip,
+          remotePort: req.socket?.remotePort,
+        }),
+      },
+    },
   });
+  registerHealth(app, { version });
+  const security = registerSecurity(app, { ...signInOf(config), dataDir, setupRequired: () => setupPending });
   if (run) {
-    if (!config.auth && !config.oidc) {
+    if (setupPending) {
+      console.warn('Setup required: open the dashboard in a browser to create the local account. Whoever finishes the setup first owns the dashboard.');
+    } else if (!activeSignIn(config).auth && !activeSignIn(config).oidc) {
       console.warn(
         source === 'store'
           ? 'No sign-in is configured: the dashboard is open to everyone who can reach it. Use a reverse proxy with authentication or configure sign-in.'
           : 'Neither AUTH_USERNAME/AUTH_PASSWORD nor OIDC_* are set: the dashboard is open to everyone who can reach it. Use a reverse proxy with authentication or set them.',
       );
     }
-    if (config.oidc) {
-      console.log(`OIDC sign-in enabled (issuer ${redactUrl(config.oidc.issuer)}, redirect URI ${config.oidc.publicUrl}/api/auth/oidc/callback)`);
+    const oidc = activeSignIn(config).oidc;
+    if (oidc) {
+      console.log(`OIDC sign-in enabled (issuer ${redactUrl(oidc.issuer)}, redirect URI ${oidc.publicUrl}/api/auth/oidc/callback)`);
     }
   }
 
@@ -244,24 +293,51 @@ export async function buildApp(opts: BuildAppOptions): Promise<BuiltApp> {
       graph.rollout.running || graph.poller.servers.some((s) => s.update?.state === 'running')
         ? 'An update or rollout is running; try again when it has finished'
         : undefined,
-    apply: (next) => {
-      // Build first: if that fails the old graph keeps running and nothing is saved.
-      const built = createGraph({ ...withDefaults(next), dataDir, port: graph.config.port });
+    apply: async (requested) => {
+      // The store never holds a plain password.
+      const next: StoredConfig = requested.auth ? { ...requested, auth: await hashedAccount(requested.auth) } : requested;
+      const full: AppConfig = { ...withDefaults(next), dataDir, port: graph.config.port };
+      if (canonical(withoutSignIn(full)) === canonical(withoutSignIn(graph.config))) {
+        // Only the sign-in changed: no need to restart the pollers.
+        store.save(next);
+        source = 'store';
+        shown = next;
+        graph.config = full;
+      } else {
+        // Build first: if that fails the old graph keeps running and nothing is saved.
+        const built = createGraph(full);
+        store.save(next);
+        source = 'store';
+        shown = next;
+        // Removed servers lose their history: a later server may reuse the id.
+        const kept = new Set(next.servers.map((x) => x.id));
+        for (const old of graph.config.servers) {
+          if (kept.has(old.id)) continue;
+          try {
+            history.deleteServer(old.id);
+          } catch (err) {
+            console.error('deleting history failed:', errorMessage(err));
+          }
+        }
+        swapGraph(built);
+      }
+      security.update(signInOf(graph.config));
+    },
+    startSession: (req, reply, username) => security.startSession(req, reply, username),
+  });
+
+  registerSetupRoutes(app, {
+    pending: () => setupPending,
+    finish: async (account: LocalAccount | undefined) => {
+      const next: StoredConfig = { ...emptyConfig(), authMode: account ? 'local' : 'none', ...(account ? { auth: account } : {}) };
       store.save(next);
       source = 'store';
       shown = next;
-      // Removed servers lose their history: a later server may reuse the id.
-      const kept = new Set(next.servers.map((x) => x.id));
-      for (const old of graph.config.servers) {
-        if (kept.has(old.id)) continue;
-        try {
-          history.deleteServer(old.id);
-        } catch (err) {
-          console.error('deleting history failed:', errorMessage(err));
-        }
-      }
-      swapGraph(built);
+      graph.config = { ...withDefaults(next), dataDir, port: graph.config.port };
+      setupPending = false;
+      security.update(signInOf(graph.config));
     },
+    startSession: (req, reply, username) => security.startSession(req, reply, username),
   });
 
   registerStatic(app, process.env.WEB_DIST ?? fileURLToPath(new URL('../../web/dist', import.meta.url)));

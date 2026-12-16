@@ -40,8 +40,16 @@ export interface AppConfig {
   updateCheckUrl: string;
   dataDir: string;
   port: number;
-  /** Optional built-in sign-in (session cookie; Basic Auth stays accepted for API clients). */
-  auth?: { username: string; password: string };
+  /**
+   * How users sign in. Absent in the environment configuration and in stores written before the sign-in tab;
+   * authModeOf() derives it from `auth` and `oidc` then.
+   */
+  authMode?: AuthMode;
+  /**
+   * The local account (session cookie; Basic Auth stays accepted for API clients). The store keeps a scrypt
+   * `passwordHash`; a plain `password` comes from the environment or a store written before hashing.
+   */
+  auth?: LocalAccount;
   /** Optional sign-in through OpenID Connect; set when OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET and PUBLIC_URL are set. */
   oidc?: OidcConfig;
   /** Lifetime of a sign-in session in days; loadConfig always sets it, DEFAULT_SESSION_DAYS applies if absent. */
@@ -49,6 +57,17 @@ export interface AppConfig {
   logLevel: string;
   /** Docker Engine API: `unix:///path` or `tcp://host:port` (plain HTTP, for a socket proxy). loadConfig always sets it. */
   dockerHost?: string;
+}
+
+export type AuthMode = 'local' | 'oidc' | 'local+oidc' | 'none';
+export const AUTH_MODES: readonly AuthMode[] = ['local', 'oidc', 'local+oidc', 'none'];
+
+export interface LocalAccount {
+  username: string;
+  /** A secret: plain only for the environment configuration or legacy stores. */
+  password?: string;
+  /** `scrypt$…`, see password.ts. */
+  passwordHash?: string;
 }
 
 export interface OidcConfig {
@@ -111,6 +130,29 @@ export function isValidDockerHost(v: unknown): boolean {
 export function withDefaults<T extends Partial<typeof ADVANCED_DEFAULTS>>(cfg: T): T & typeof ADVANCED_DEFAULTS {
   return { ...ADVANCED_DEFAULTS, ...cfg };
 }
+
+/** The sign-in mode of a configuration: the explicit one, otherwise derived from the configured account and OIDC. */
+export function authModeOf(cfg: Pick<AppConfig, 'authMode' | 'auth' | 'oidc'>): AuthMode {
+  if (cfg.authMode !== undefined) return cfg.authMode;
+  if (cfg.auth && cfg.oidc) return 'local+oidc';
+  if (cfg.oidc) return 'oidc';
+  return cfg.auth ? 'local' : 'none';
+}
+
+/** What is switched on by the sign-in mode: the local account and/or OIDC (nothing for mode `none`). */
+export function activeSignIn(cfg: Pick<AppConfig, 'authMode' | 'auth' | 'oidc'>): { auth?: LocalAccount; oidc?: OidcConfig } {
+  const mode = authModeOf(cfg);
+  return {
+    ...(mode !== 'oidc' && mode !== 'none' && cfg.auth ? { auth: cfg.auth } : {}),
+    ...(mode !== 'local' && mode !== 'none' && cfg.oidc ? { oidc: cfg.oidc } : {}),
+  };
+}
+
+/** The configuration while the first-run setup is pending: no servers yet, every other option at its default. */
+export function emptyConfig(): Omit<AppConfig, 'dataDir' | 'port' | AdvancedKey> {
+  return { servers: [], origin: 'auto', sessionDays: DEFAULT_SESSION_DAYS };
+}
+
 
 interface Raw {
   value: string;

@@ -3,6 +3,8 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import * as client from 'openid-client';
+import type { LocalAccount } from './config.ts';
+import { verifyPassword } from './password.ts';
 
 const COOKIE = 'dns_dashboard_session';
 const OIDC_COOKIE = 'dns_dashboard_oidc';
@@ -43,14 +45,25 @@ export interface OidcOptions {
   allowInsecureRequests?: boolean;
 }
 
+/** What can change while the app runs. */
+export interface SignInSettings {
+  auth?: LocalAccount;
+  /** Optional sign-in through OpenID Connect (authorization code flow with PKCE). */
+  oidc?: OidcOptions;
+  /** Session lifetime in days. */
+  sessionDays: number;
+}
+
 export interface SecurityOptions {
-  auth?: { username: string; password: string };
+  auth?: LocalAccount;
   /** Optional sign-in through OpenID Connect (authorization code flow with PKCE). */
   oidc?: OidcOptions;
   /** Directory where the sessions are persisted. */
   dataDir: string;
   /** Session lifetime in days. */
   sessionDays: number;
+  /** While true, every /api route except the setup endpoints answers 503 `{ setupRequired: true }`. */
+  setupRequired?: () => boolean;
   /** Clock in ms since the epoch (injectable for tests). */
   now?: () => number;
 }
@@ -71,14 +84,14 @@ class SessionStore {
   private readonly key: Buffer;
   /** token hash -> session */
   private readonly sessions = new Map<string, Session>();
-  private readonly lifetimeMs: number;
+  private lifetimeMs: number;
   private readonly now: () => number;
   private readonly onPersistError: (err: unknown) => void;
   private persistWarned = false;
 
   constructor(
     dataDir: string,
-    credentials: { auth?: { username: string; password: string }; oidc?: OidcOptions },
+    credentials: { auth?: LocalAccount; oidc?: OidcOptions },
     lifetimeMs: number,
     now: () => number,
     onPersistError: (err: unknown) => void,
@@ -92,7 +105,7 @@ class SessionStore {
       JSON.stringify([
         'dns-dashboard-session-v2',
         auth?.username ?? null,
-        auth?.password ?? null,
+        auth?.password ?? auth?.passwordHash ?? null,
         oidc?.issuer ?? null,
         oidc?.clientId ?? null,
         oidc?.clientSecret ?? null,
@@ -164,6 +177,10 @@ class SessionStore {
     return s.username;
   }
 
+  setLifetime(lifetimeMs: number): void {
+    this.lifetimeMs = lifetimeMs;
+  }
+
   destroy(token: string | undefined): void {
     if (token && this.sessions.delete(this.hash(token))) this.save();
   }
@@ -213,6 +230,9 @@ class Throttle {
     this.failures.delete(ip);
   }
 }
+
+/** Identifies the local account (name and secret material) and the OIDC client, to tell whether sessions stay valid. */
+const accountKey = (auth: LocalAccount | undefined) => JSON.stringify([auth?.username ?? null, auth?.password ?? auth?.passwordHash ?? null]);
 
 function readCookie(req: FastifyRequest, name: string): string | undefined {
   const header = req.headers.cookie;
@@ -350,71 +370,105 @@ class OidcClient {
  * Decides by the route Fastify matched and by the percent-decoded path, so no spelling of a protected route
  * is treated as public. A path that cannot be decoded counts as protected.
  */
-function classify(req: FastifyRequest): { isHealth: boolean; isApi: boolean; isAuthRoute: boolean } {
+function classify(req: FastifyRequest): { isHealth: boolean; isApi: boolean; isAuthRoute: boolean; isSetup: boolean } {
   const pattern = req.routeOptions?.url;
   const rawPath = req.url.split('?')[0];
   let decoded: string;
   try {
     decoded = decodeURIComponent(rawPath);
   } catch {
-    return { isHealth: false, isApi: true, isAuthRoute: false };
+    return { isHealth: false, isApi: true, isAuthRoute: false, isSetup: false };
   }
 
   const isHealth = pattern === '/healthz' || (pattern === undefined && decoded === '/healthz');
   const isApi = (pattern?.startsWith('/api/') ?? false) || decoded.startsWith('/api/');
   const isAuthRoute = pattern !== undefined ? pattern.startsWith('/api/auth/') : decoded.startsWith('/api/auth/');
-  return { isHealth, isApi, isAuthRoute };
+  const isSetup = pattern !== undefined ? pattern === '/api/setup' : decoded === '/api/setup';
+  return { isHealth, isApi, isAuthRoute, isSetup };
+}
+
+/** Controls of the sign-in that the rest of the app needs. */
+export interface Security {
+  /** Applies new sign-in settings without a restart. Sessions stay valid unless the local account changed. */
+  update(next: SignInSettings): void;
+  /** Signs the requester in as `username` (sets the session cookie). Needs a sign-in method to be active. */
+  startSession(req: FastifyRequest, reply: FastifyReply, username: string): void;
+}
+
+/** The state that `update` swaps. */
+interface Active {
+  auth?: LocalAccount;
+  oidc?: OidcOptions;
+  sessionDays: number;
+  sessions?: SessionStore;
+  oidcClient?: OidcClient;
 }
 
 /**
  * Optional sign-in for /api/*: a session cookie from POST /api/auth/login (local credentials) or from the OIDC
  * callback, or Basic Auth for scripts (local credentials only). Brute-force throttling for the local credentials,
  * plus protection of mutating requests against cross-site requests via Sec-Fetch-Site.
- * /healthz and everything outside /api/ (the static frontend) stay public.
+ * /healthz and everything outside /api/ (the static frontend) stay public; /api/setup is public as well, its
+ * handler decides by itself.
  */
-export function registerSecurity(app: FastifyInstance, opts: SecurityOptions): void {
-  const { auth, oidc } = opts;
+export function registerSecurity(app: FastifyInstance, opts: SecurityOptions): Security {
   const now = opts.now ?? Date.now;
-  const lifetimeMs = opts.sessionDays * DAY_MS;
-  const authRequired = auth !== undefined || oidc !== undefined;
-  const sessions = authRequired
-    ? new SessionStore(opts.dataDir, { auth, oidc }, lifetimeMs, now, (err) =>
-        app.log.warn({ err }, 'Sessions cannot be persisted; they are kept in memory only and are lost on restart'),
-      )
-    : undefined;
   const throttle = new Throttle(now);
-  const oidcClient = oidc ? new OidcClient(oidc) : undefined;
   const sealer = new TransactionSealer();
 
-  const credentialsOk = (username: string, password: string): boolean => {
+  const build = (settings: SignInSettings, previous?: Active): Active => {
+    const { auth, oidc, sessionDays } = settings;
+    const lifetimeMs = sessionDays * DAY_MS;
+    let sessions: SessionStore | undefined;
+    if (auth !== undefined || oidc !== undefined) {
+      if (previous?.sessions && accountKey(previous.auth) === accountKey(auth)) {
+        sessions = previous.sessions;
+        sessions.setLifetime(lifetimeMs);
+      } else {
+        sessions = new SessionStore(opts.dataDir, { auth, oidc }, lifetimeMs, now, (err) =>
+          app.log.warn({ err }, 'Sessions cannot be persisted; they are kept in memory only and are lost on restart'),
+        );
+      }
+    }
+    const sameOidc = previous?.oidc !== undefined && oidc !== undefined && JSON.stringify(previous.oidc) === JSON.stringify(oidc);
+    const oidcClient = oidc ? (sameOidc ? previous?.oidcClient : new OidcClient(oidc)) : undefined;
+    return { auth, oidc, sessionDays, sessions, oidcClient };
+  };
+
+  let active = build({ auth: opts.auth, oidc: opts.oidc, sessionDays: opts.sessionDays });
+
+  const credentialsOk = async (username: string, password: string): Promise<boolean> => {
+    const { auth } = active;
     if (!auth) return false;
     // Evaluate both comparisons so timing does not reveal which part was wrong.
     const userOk = safeEqual(username, auth.username);
-    const passOk = safeEqual(password, auth.password);
+    const passOk = auth.passwordHash ? await verifyPassword(password, auth.passwordHash) : safeEqual(password, auth.password ?? '');
     return userOk && passOk;
   };
 
-  const basicOk = (header: string): boolean => {
+  const basicOk = (header: string): Promise<boolean> => {
     const decoded = Buffer.from(header.slice(6).trim(), 'base64').toString('utf8');
     const sep = decoded.indexOf(':');
-    return sep >= 0 && credentialsOk(decoded.slice(0, sep), decoded.slice(sep + 1));
+    return sep >= 0 ? credentialsOk(decoded.slice(0, sep), decoded.slice(sep + 1)) : Promise.resolve(false);
   };
 
   const tooMany = (reply: FastifyReply, seconds: number) =>
     reply.code(429).header('Retry-After', String(seconds)).send({ error: 'Too many failed attempts' });
 
   app.addHook('onRequest', async (req, reply) => {
-    const { isHealth, isApi, isAuthRoute } = classify(req);
+    const { isHealth, isApi, isAuthRoute, isSetup } = classify(req);
     if (isHealth) return;
+    if (isApi && !isSetup && opts.setupRequired?.()) return reply.code(503).send({ setupRequired: true });
 
-    if (sessions && isApi && !isAuthRoute) {
+    const { sessions, auth } = active;
+    if (sessions && isApi && !isAuthRoute && !isSetup) {
       if (sessions.get(readCookie(req, COOKIE)) === undefined) {
         const header = req.headers.authorization ?? '';
         // Basic Auth exists only with local credentials.
         if (!auth || !/^basic /i.test(header)) return reply.code(401).send({ error: 'Unauthorized' });
         const wait = throttle.retryAfter(req.ip);
         if (wait > 0) return tooMany(reply, wait);
-        if (!basicOk(header)) {
+        if (!(await basicOk(header))) {
           throttle.fail(req.ip);
           return reply.code(401).send({ error: 'Unauthorized' });
         }
@@ -427,14 +481,19 @@ export function registerSecurity(app: FastifyInstance, opts: SecurityOptions): v
     }
   });
 
-  const methods = { password: auth !== undefined, oidc: oidc ? { name: oidc.name } : null };
-
   app.get('/api/auth/session', async (req) => {
+    const { auth, oidc, sessions } = active;
     const username = sessions?.get(readCookie(req, COOKIE));
-    return { authRequired, authenticated: username !== undefined, username: username ?? null, methods };
+    return {
+      authRequired: sessions !== undefined,
+      authenticated: username !== undefined,
+      username: username ?? null,
+      methods: { password: auth !== undefined, oidc: oidc ? { name: oidc.name } : null },
+    };
   });
 
   app.post('/api/auth/login', async (req, reply) => {
+    const { auth, sessions, sessionDays } = active;
     if (!auth || !sessions) return reply.code(404).send({ error: 'Not Found' });
     const wait = throttle.retryAfter(req.ip);
     if (wait > 0) return tooMany(reply, wait);
@@ -442,24 +501,25 @@ export function registerSecurity(app: FastifyInstance, opts: SecurityOptions): v
     const body = req.body as { username?: unknown; password?: unknown } | null | undefined;
     const username = typeof body === 'object' && body !== null ? body.username : undefined;
     const password = typeof body === 'object' && body !== null ? body.password : undefined;
-    const ok = typeof username === 'string' && typeof password === 'string' && credentialsOk(username, password);
+    const ok = typeof username === 'string' && typeof password === 'string' && (await credentialsOk(username, password));
     if (!ok) {
       throttle.fail(req.ip);
       return reply.code(401).send({ error: INVALID_LOGIN });
     }
     throttle.reset(req.ip);
-    setCookie(reply, req, sessions.create(auth.username), opts.sessionDays * 86_400);
+    setCookie(reply, req, sessions.create(auth.username), sessionDays * 86_400);
     return { ok: true, username: auth.username };
   });
 
   app.post('/api/auth/logout', async (req, reply) => {
-    sessions?.destroy(readCookie(req, COOKIE));
+    active.sessions?.destroy(readCookie(req, COOKIE));
     setCookie(reply, req, '', 0);
     return { ok: true };
   });
 
   // The OIDC routes always exist, so the static catch-all never answers them; without OIDC they are 404.
   app.get('/api/auth/oidc/start', async (req, reply) => {
+    const { oidc, oidcClient } = active;
     if (!oidc || !oidcClient) return reply.code(404).send({ error: 'Not Found' });
     let config: client.Configuration;
     try {
@@ -483,6 +543,7 @@ export function registerSecurity(app: FastifyInstance, opts: SecurityOptions): v
   });
 
   app.get('/api/auth/oidc/callback', async (req, reply) => {
+    const { oidc, oidcClient, sessions, sessionDays } = active;
     if (!oidc || !oidcClient || !sessions) return reply.code(404).send({ error: 'Not Found' });
     // The transaction is single-use: the cookie is cleared on every outcome.
     setCookie(reply, req, '', 0, OIDC_COOKIE_OPTS);
@@ -527,7 +588,17 @@ export function registerSecurity(app: FastifyInstance, opts: SecurityOptions): v
       return fail('forbidden');
     }
 
-    setCookie(reply, req, sessions.create(usernameOf(claims)), opts.sessionDays * 86_400);
+    setCookie(reply, req, sessions.create(usernameOf(claims)), sessionDays * 86_400);
     return reply.redirect('/', 302);
   });
+
+  return {
+    update: (next) => {
+      active = build(next, active);
+    },
+    startSession: (req, reply, username) => {
+      const { sessions, sessionDays } = active;
+      if (sessions) setCookie(reply, req, sessions.create(username), sessionDays * 86_400);
+    },
+  };
 }
