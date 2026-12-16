@@ -218,3 +218,43 @@ test('AC-3: the server listens on PORT and creates its config.db in DATA_DIR (al
   }
   assert.equal(storedDoc(server.dataDir), undefined, `the store in DATA_DIR is still empty (setup pending). Output: ${output}`);
 });
+
+// ---------------------------------------------------------------- Ticket #71, AC-1
+// PORT_FILE and DATA_DIR_FILE (accepted before 2.0) are ignored now: PORT and DATA_DIR take only the plain value.
+// Setting one of them yields the startup warning that names it, never its value; PORT and DATA_DIR are not named.
+
+for (const name of ['PORT_FILE', 'DATA_DIR_FILE']) {
+  test(`AC-1: with only ${name} set, the startup warning names ${name} and contains no value`, async () => {
+    const value = `/run/secrets/${name.toLowerCase()}-value-Jt71`;
+    const server = await startServer({ [name]: value });
+    await delay(300);
+    const output = await server.stop();
+
+    const naming = lines(output).filter((l) => nameRe(name).test(l));
+    assert.equal(naming.length, 1, `expected exactly one line naming ${name}, got ${naming.length}:\n${output}`);
+    const warning = naming[0];
+    assert.match(warning, /ignor/i, `the line naming ${name} is the ignore warning: ${warning}`);
+    assert.match(warning, /setup|configuration/i, `the warning points to the setup / Configuration page: ${warning}`);
+    for (const kept of ['PORT', 'DATA_DIR', 'TZ', 'PATH']) {
+      assert.doesNotMatch(warning, nameRe(kept), `${kept} is not an ignored variable: ${warning}`);
+    }
+    assert.ok(!output.includes(value), `the output contains the value of ${name}: ${output}`);
+    assert.ok(!output.includes('Jt71'), `the output contains part of the value of ${name}: ${output}`);
+  });
+}
+
+test('AC-1: with PORT_FILE and DATA_DIR_FILE set, one warning names both and contains neither value', async () => {
+  const vars = { PORT_FILE: '/run/secrets/port-value-Wd71', DATA_DIR_FILE: '/run/secrets/data-dir-value-Ce71' };
+  const server = await startServer(vars);
+  await delay(300);
+  const output = await server.stop();
+
+  const naming = lines(output).filter((l) => Object.keys(vars).some((n) => nameRe(n).test(l)));
+  assert.equal(naming.length, 1, `expected exactly one line naming the ignored variables, got ${naming.length}:\n${output}`);
+  for (const name of Object.keys(vars)) assert.match(naming[0], nameRe(name), `the warning must name ${name}: ${naming[0]}`);
+  for (const kept of ['PORT', 'DATA_DIR']) assert.doesNotMatch(naming[0], nameRe(kept), `${kept} is still valid: ${naming[0]}`);
+  for (const [name, value] of Object.entries(vars)) {
+    assert.ok(!output.includes(value), `the output contains the value of ${name}: ${output}`);
+  }
+  assert.ok(!/Wd71|Ce71/.test(output), `the output contains part of a value: ${output}`);
+});

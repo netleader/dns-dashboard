@@ -4,7 +4,7 @@ import { App } from '../App';
 
 // Ticket #62: the "Advanced" tab of the Configuration page (`#/configuration?tab=advanced`), English strings.
 // API contract (see app/server/test/config-advanced.test.ts):
-//   GET api/config -> { source, servers, origin, ..., <advanced option>?, defaults: { <all 9 options>: <default> } }.
+//   GET api/config -> { servers, origin, ..., <advanced option>?, defaults: { <all 9 options>: <default> } }.
 //     An advanced option that is not stored is absent from the body; `defaults` holds every default.
 //   PATCH api/config with ONLY the changed options; "Reset to default" sends the option as `null`.
 //     Numbers are sent as JSON numbers. A 400 answers { errors: [{ path, message }] } (path = option name).
@@ -53,7 +53,6 @@ const LABELS: Record<Option, RegExp> = {
 };
 
 const BASE = {
-  source: 'store',
   servers: [{ id: 'dns1', name: 'Alpha', url: 'http://192.0.2.11', color: '#199e70', passwordSet: false, updateTokenSet: false }],
   origin: 'auto',
   defaults: DEFAULTS,

@@ -45,7 +45,6 @@ function json(body: unknown, status = 200) {
 }
 
 const COMMON = {
-  source: 'store',
   pollInterval: 10,
   querylogPollInterval: 5,
   historyRawDays: 7,

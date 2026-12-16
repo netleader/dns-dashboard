@@ -56,7 +56,6 @@ const OIDC_PUBLIC = {
 
 function configFor(authMode: string, withOidc: boolean) {
   return {
-    source: 'store',
     servers: [{ id: 'dns1', name: 'Alpha', url: 'http://192.0.2.11', color: '#199e70', passwordSet: false, updateTokenSet: false }],
     origin: 'auto',
     pollInterval: 10,

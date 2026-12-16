@@ -18,10 +18,10 @@ import { ConfigStore, type StoredConfig } from '../src/config-store.ts';
 //     even if invalid. Since #63 an empty store means setup mode, also when old variables such as DNS1_URL are set.
 //     start (default true) starts poller/ingestor timers; these tests pass false, so nothing touches the network.
 //     close() stops timers and closes Fastify, the history DB and the store.
-//   GET /api/config  -> 200 { source: 'store', ...effective config }, secrets replaced by flags:
+//   GET /api/config  -> 200 { ...effective config }, secrets replaced by flags (no `source` field since #71):
 //     servers[i].passwordSet, servers[i].updateTokenSet, sync.passwordSet, auth.passwordSet, oidc.clientSecretSet.
 //     No `password`, `updateToken` or `clientSecret` key and no secret value anywhere in the response.
-//   PATCH /api/config (partial config) -> 200 with the same shape as GET (source 'store'), saved to the store and
+//   PATCH /api/config (partial config) -> 200 with the same shape as GET, saved to the store and
 //     applied live: poller, overview etc. are rebuilt and the new overview is published to all SSE subscribers.
 //     Objects are deep-merged. `servers`, when given, is the complete new list: an entry with an existing `id` is
 //     merged onto that server, an entry without `id` is a new server and gets the lowest free id (dns1..dns4).
@@ -153,9 +153,7 @@ async function patchConfig(app: FastifyInstance, body: unknown, headers: Record<
 async function patchOk(app: FastifyInstance, body: unknown, headers: Record<string, string> = {}): Promise<Json> {
   const res = await patchConfig(app, body, headers);
   assert.equal(res.statusCode, 200, res.body);
-  const json = jsonOf(res);
-  assert.equal(json.source, 'store');
-  return json;
+  return jsonOf(res);
 }
 
 /** All object keys at any depth. */
@@ -290,13 +288,12 @@ test('AC-4: with an empty store the environment is ignored: setup mode, nothing 
   assert.equal(stored(s.dir), undefined);
 });
 
-test('AC-4: with a stored config the environment is ignored and source is "store"', async () => {
+test('AC-4: with a stored config the environment is ignored', async () => {
   const s = await start({
     cfg: BASE,
     env: { DNS1_URL: 'http://192.0.2.21', DNS1_NAME: 'Env One', DNS2_URL: 'http://192.0.2.22', POLL_INTERVAL: '25' },
   });
   const cfg = await getConfig(s.app);
-  assert.equal(cfg.source, 'store');
   assert.deepEqual(listed(cfg.servers), [ALPHA, GAMMA]);
   assert.equal(cfg.pollInterval, 10);
   assert.deepEqual(await serversRoute(s.app), [ALPHA, GAMMA]);
@@ -306,7 +303,6 @@ test('AC-4: with a stored config the environment is ignored and source is "store
 test('AC-4: with a stored config even invalid environment variables do not stop the app', async () => {
   const s = await start({ cfg: BASE, env: { DNS1_URL: 'ftp://192.0.2.21', POLL_INTERVAL: 'often', LOG_LEVEL: 'loud' } });
   const cfg = await getConfig(s.app);
-  assert.equal(cfg.source, 'store');
   assert.deepEqual(listed(cfg.servers), [ALPHA, GAMMA]);
 });
 
@@ -322,7 +318,6 @@ test('AC-5: GET /api/config never returns secret values and flags every secret f
   assertNoSecrets(res.body);
   const body = jsonOf(res);
 
-  assert.equal(body.source, 'store');
   const [dns1, dns3] = body.servers;
   assert.equal(dns1.id, 'dns1');
   assert.equal(dns1.username, 'admin1');
@@ -518,13 +513,13 @@ test('AC-10: with sign-in from the store, GET and PATCH /api/config without vali
   assert.equal(stored(s.dir)!.pollInterval, 10, 'an unauthenticated PATCH must not change anything');
 
   // Valid Basic Auth and a valid session both get through.
-  assert.equal((await getConfig(s.app, AS_ADMIN)).source, 'store');
+  assert.deepEqual(listed((await getConfig(s.app, AS_ADMIN)).servers), [ALPHA, GAMMA]);
   const login = await s.app.inject({ method: 'POST', url: '/api/auth/login', payload: AUTH });
   assert.equal(login.statusCode, 200, login.body);
   const setCookie = [login.headers['set-cookie']].flat().map(String).find((l) => l.startsWith(`${COOKIE}=`));
   assert.ok(setCookie, 'login must set the session cookie');
   const cookie = { cookie: setCookie.split(';')[0] };
-  assert.equal((await getConfig(s.app, cookie)).source, 'store');
+  assert.deepEqual(listed((await getConfig(s.app, cookie)).servers), [ALPHA, GAMMA]);
   await patchOk(s.app, { pollInterval: 20 }, cookie);
   assert.equal(stored(s.dir)!.pollInterval, 20);
 });
@@ -536,4 +531,34 @@ test('AC-10: with OIDC-only sign-in from the store, /api/config without a sessio
   assert.equal((await s.app.inject({ method: 'GET', url: '/api/config' })).statusCode, 401);
   assert.equal((await patchConfig(s.app, { pollInterval: 20 })).statusCode, 401);
   assert.equal(stored(s.dir)!.pollInterval, 10);
+});
+
+// ---------------------------------------------------------------- Ticket #71, AC-3
+// `ConfigSource` is gone: GET and PATCH /api/config answer the effective config without a `source` field.
+
+test('AC-3: GET /api/config answers the effective config without a source field', async () => {
+  const s = await start({ cfg: BASE });
+  const res = await s.app.inject({ method: 'GET', url: '/api/config' });
+  assert.equal(res.statusCode, 200, res.body);
+  const body = jsonOf(res);
+  assert.equal(Object.hasOwn(body, 'source'), false, `GET /api/config must not have a "source" field: ${res.body}`);
+  // Still the full effective config.
+  assert.deepEqual(listed(body.servers), [ALPHA, GAMMA]);
+  assert.equal(body.origin, 'dns1');
+  assert.equal(body.pollInterval, 10);
+  assert.equal(body.sync.url, 'http://192.0.2.30:8080');
+  assertNoSecrets(res.body);
+});
+
+test('AC-3: PATCH /api/config answers the applied config without a source field', async () => {
+  const s = await start({ cfg: BASE });
+  const res = await patchConfig(s.app, { pollInterval: 20, origin: 'dns3' });
+  assert.equal(res.statusCode, 200, res.body);
+  const body = jsonOf(res);
+  assert.equal(Object.hasOwn(body, 'source'), false, `PATCH /api/config must not have a "source" field: ${res.body}`);
+  assert.equal(body.pollInterval, 20);
+  assert.equal(body.origin, 'dns3');
+  assert.deepEqual(listed(body.servers), [ALPHA, GAMMA]);
+  assert.equal(stored(s.dir)!.pollInterval, 20);
+  assertNoSecrets(res.body);
 });

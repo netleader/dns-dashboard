@@ -160,9 +160,7 @@ async function patchConfig(app: FastifyInstance, body: unknown): Promise<Res> {
 async function patchOk(app: FastifyInstance, body: unknown): Promise<Json> {
   const res = await patchConfig(app, body);
   assert.equal(res.statusCode, 200, res.body);
-  const json = jsonOf(res);
-  assert.equal(json.source, 'store');
-  return json;
+  return jsonOf(res);
 }
 
 async function testDocker(app: FastifyInstance, dockerHost: string): Promise<Json> {
@@ -286,7 +284,6 @@ async function waitUntil(cond: () => boolean, timeoutMs: number, what: string): 
 test('AC-1: GET /api/config omits unset advanced options and reports every default', async () => {
   const s = await start({ cfg: sparse({ ...clone(MINIMAL), pollInterval: 20, logLevel: 'debug' }) });
   const cfg = await getConfig(s.app);
-  assert.equal(cfg.source, 'store');
   assert.deepEqual(cfg.defaults, DEFAULTS);
   assert.equal(cfg.pollInterval, 20);
   assert.equal(cfg.logLevel, 'debug');
@@ -438,7 +435,7 @@ test('AC-5: every advanced option can be reset; after a restart the defaults sti
   const effective = again.built.config();
   for (const [k, v] of Object.entries(DEFAULTS)) assert.deepEqual((effective as unknown as Json)[k], v, k);
   assert.equal(again.app.log.level, 'warn');
-  assert.equal((await getConfig(again.app)).source, 'store');
+  assert.deepEqual((await getConfig(again.app)).defaults, DEFAULTS);
 });
 
 // ---------------------------------------------------------------- AC-6

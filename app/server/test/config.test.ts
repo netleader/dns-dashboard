@@ -7,6 +7,7 @@ import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import { buildApp } from '../src/app.ts';
 import { loadConfig } from '../src/config.ts';
 import { ConfigStore } from '../src/config-store.ts';
+import { LEGACY_ENV_NAMES, legacyEnvSet } from '../src/legacy-env.ts';
 
 // Ticket #63: the environment configuration is removed (hard cut, no import).
 // Public interface used here (decisions recorded on the ticket):
@@ -201,4 +202,29 @@ test('AC-3: buildApp listens on PORT and keeps config.db in its data dir, whatev
   assert.equal(s.built.config().port, 9321);
   assert.equal(s.built.config().dataDir, s.dir);
   assert.ok(existsSync(join(s.dir, 'config.db')), `config.db must be created in ${s.dir}`);
+});
+
+// ---------------------------------------------------------------- Ticket #71, AC-1
+// app/server/src/legacy-env.ts: legacyEnvSet(env) returns the names (never values) of the ignored variables that are
+// set. Before 2.0 every variable accepted `_FILE`; PORT and DATA_DIR now take only the plain value, so PORT_FILE and
+// DATA_DIR_FILE are ignored and must be warned about. PORT and DATA_DIR themselves stay valid and are never listed.
+
+test('AC-1: legacyEnvSet lists PORT_FILE and DATA_DIR_FILE by name, but not PORT or DATA_DIR', () => {
+  const portFile = '/run/secrets/port-value-Qx71';
+  const dataDirFile = '/run/secrets/data-dir-value-Zr71';
+  const env = { PORT: '9321', DATA_DIR: '/data', TZ: 'Europe/Berlin', PORT_FILE: portFile, DATA_DIR_FILE: dataDirFile };
+
+  assert.deepEqual([...legacyEnvSet(env)].sort(), ['DATA_DIR_FILE', 'PORT_FILE']);
+  assert.deepEqual(legacyEnvSet({ PORT_FILE: portFile }), ['PORT_FILE']);
+  assert.deepEqual(legacyEnvSet({ DATA_DIR_FILE: dataDirFile }), ['DATA_DIR_FILE']);
+  for (const value of [portFile, dataDirFile]) {
+    assert.ok(!legacyEnvSet(env).join(' ').includes(value), 'names only, never values');
+  }
+
+  assert.ok(LEGACY_ENV_NAMES.includes('PORT_FILE'));
+  assert.ok(LEGACY_ENV_NAMES.includes('DATA_DIR_FILE'));
+  for (const kept of ['PORT', 'DATA_DIR', 'TZ']) {
+    assert.ok(!LEGACY_ENV_NAMES.includes(kept), `${kept} is still a valid variable`);
+  }
+  assert.deepEqual(legacyEnvSet({ PORT: '9321', DATA_DIR: '/data', TZ: 'Europe/Berlin' }), []);
 });
