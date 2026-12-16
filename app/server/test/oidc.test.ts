@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
 import { type KeyObject, createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { type IncomingHttpHeaders, type Server, createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import Fastify, { type FastifyInstance, type LightMyRequestResponse } from 'fastify';
+import { buildApp as buildDashboard } from '../src/app.ts';
+import { ConfigStore, type StoredConfig } from '../src/config-store.ts';
 import { registerHealth } from '../src/health.ts';
 import { registerSecurity } from '../src/security.ts';
 
@@ -846,4 +850,234 @@ test('AC-10: an OIDC session survives a restart with the same dataDir and config
   } finally {
     await rotated.app.close();
   }
+});
+
+// ================================================================ Ticket #61: OIDC configured in the web UI
+// Public interface used here (decisions recorded on the ticket):
+//   buildApp({ env, dataDir, start: false }) from app.ts; the stored config holds `authMode`
+//     ('local' | 'oidc' | 'local+oidc' | 'none'), the local account `auth`, the OIDC settings `oidc`
+//     ({ issuer, clientId, clientSecret, publicUrl, name?, scopes, allowedGroups? }) and `sessionDays`.
+//   PATCH /api/config { authMode, oidc } saves and applies live. OIDC settings are kept while OIDC is disabled
+//     (authMode 'local' or 'none'); `name` defaults to "SSO". While OIDC is enabled: issuer must be https
+//     ('oidc.issuer'), scopes must contain "openid" ('oidc.scopes'), allowedGroups must not consist of blank
+//     entries only ('oidc.allowedGroups'). Scopes are only validated while OIDC is enabled.
+//   The client secret is write-only: responses carry `oidc.clientSecretSet`, never the value or a `clientSecret` key.
+// The OIDC issuer below is an https URL on a closed loopback port, so discovery fails fast without any network:
+// GET /api/auth/oidc/start then answers 302 /?auth_error=failed (404 while OIDC is off).
+
+const UI_ADMIN = { username: 'dash-admin', password: 'oidc-ui-local-Tb58Wk' };
+const UI_SECRET = 'oidc-ui-secret-Pq73WsLx';
+
+const UI_SEEDED: StoredConfig & { authMode: string } = {
+  servers: [{ id: 'dns1', name: 'Alpha', url: 'http://192.0.2.11', color: '#199e70' }],
+  origin: 'auto',
+  pollInterval: 10,
+  querylogPollInterval: 5,
+  historyRawDays: 7,
+  historyHourlyDays: 365,
+  dnsProbeDomain: 'probe.example.com',
+  dnsProbeInterval: 60,
+  updateCheckUrl: 'https://releases.example.com/version.json',
+  authMode: 'local',
+  auth: { username: UI_ADMIN.username, password: UI_ADMIN.password },
+  sessionDays: 30,
+  logLevel: 'warn',
+  dockerHost: 'unix:///var/run/docker.sock',
+};
+
+const AS_UI_ADMIN = { authorization: `Basic ${Buffer.from(`${UI_ADMIN.username}:${UI_ADMIN.password}`).toString('base64')}` };
+
+async function uiOidc(over: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+  return {
+    issuer: `https://127.0.0.1:${await freePort()}/application/o/dns-dashboard/`,
+    clientId: 'dns-dashboard-ui',
+    clientSecret: UI_SECRET,
+    publicUrl: 'https://dns.example.com',
+    name: 'Authentik',
+    scopes: ['openid', 'profile', 'email'],
+    allowedGroups: ['dns-admins'],
+    ...over,
+  };
+}
+
+const dashboards: Array<() => Promise<void>> = [];
+after(async () => {
+  for (const c of dashboards.splice(0)) await c().catch(() => undefined);
+});
+
+/** Starts the whole app (timers off) on a data dir seeded with a stored config. */
+async function startDashboard(cfg: object): Promise<{ app: FastifyInstance; dir: string }> {
+  const dir = tempDir();
+  const store = new ConfigStore(dir);
+  store.save(structuredClone(cfg) as StoredConfig);
+  store.close();
+  const built = await buildDashboard({ env: { DATA_DIR: dir } as NodeJS.ProcessEnv, dataDir: dir, start: false, version: '0.0.0-test' });
+  dashboards.push(() => built.close());
+  return { app: built.app, dir };
+}
+
+function storedOf(dir: string): Record<string, any> | undefined {
+  const store = new ConfigStore(dir);
+  try {
+    return store.get() as Record<string, any> | undefined;
+  } finally {
+    store.close();
+  }
+}
+
+/** All object keys at any depth. */
+function keysDeep(v: unknown, out = new Set<string>()): Set<string> {
+  if (Array.isArray(v)) for (const x of v) keysDeep(x, out);
+  else if (v !== null && typeof v === 'object') {
+    for (const [k, x] of Object.entries(v)) {
+      out.add(k);
+      keysDeep(x, out);
+    }
+  }
+  return out;
+}
+
+function assertNoClientSecret(res: Res, label: string): void {
+  assert.ok(!res.body.includes(UI_SECRET), `${label}: the client secret must not appear: ${res.body}`);
+  if (/^application\/json/.test(String(res.headers['content-type'] ?? ''))) {
+    assert.ok(!keysDeep(res.json()).has('clientSecret'), `${label}: no clientSecret key: ${res.body}`);
+  }
+}
+
+const patchConfig = (app: FastifyInstance, body: object) =>
+  app.inject({ method: 'PATCH', url: '/api/config', payload: body, headers: AS_UI_ADMIN });
+
+async function methodsOf(app: FastifyInstance): Promise<unknown> {
+  const res = await session(app);
+  assert.equal(res.statusCode, 200, res.body);
+  assertNoClientSecret(res, 'GET /api/auth/session');
+  return res.json().methods;
+}
+
+/** Asserts a 400 whose error paths are exactly `paths`, with nothing saved and OIDC still off. */
+async function assertRejected(d: { app: FastifyInstance; dir: string }, body: object, paths: string[]): Promise<void> {
+  const before = storedOf(d.dir);
+  const res = await patchConfig(d.app, body);
+  assert.equal(res.statusCode, 400, res.body);
+  const errors = res.json().errors as Array<{ path: string; message: string }>;
+  assert.deepEqual(errors.map((e) => e.path), paths, res.body);
+  assertNoClientSecret(res, 'PATCH 400');
+  assert.deepEqual(storedOf(d.dir), before, 'nothing is saved');
+  assert.deepEqual(await methodsOf(d.app), { password: true, oidc: null }, 'nothing is applied');
+}
+
+// ---------------------------------------------------------------- #61 AC-6
+
+test('AC-6: saving valid OIDC settings offers OIDC sign-in without restart and never returns the client secret', async () => {
+  const d = await startDashboard(UI_SEEDED);
+  assert.deepEqual(await methodsOf(d.app), { password: true, oidc: null });
+  assert.equal((await d.app.inject({ method: 'GET', url: '/api/auth/oidc/start' })).statusCode, 404, 'OIDC is off before');
+
+  const oidc = await uiOidc();
+  const res = await patchConfig(d.app, { authMode: 'local+oidc', oidc });
+  assert.equal(res.statusCode, 200, res.body);
+  assertNoClientSecret(res, 'PATCH 200');
+  const saved = res.json();
+  assert.equal(saved.authMode, 'local+oidc');
+  assert.equal(saved.oidc.issuer, oidc.issuer);
+  assert.equal(saved.oidc.clientId, 'dns-dashboard-ui');
+  assert.equal(saved.oidc.clientSecretSet, true);
+  assert.deepEqual(saved.oidc.allowedGroups, ['dns-admins']);
+
+  // Live: the sign-in page now offers OIDC next to the password, and the OIDC routes are active.
+  assert.deepEqual(await methodsOf(d.app), { password: true, oidc: { name: 'Authentik' } });
+  const startRes = await d.app.inject({ method: 'GET', url: '/api/auth/oidc/start' });
+  assert.equal(startRes.statusCode, 302, startRes.body);
+  assert.equal(startRes.headers.location, '/?auth_error=failed', 'discovery is attempted against the new issuer');
+
+  const cfg = await d.app.inject({ method: 'GET', url: '/api/config', headers: AS_UI_ADMIN });
+  assert.equal(cfg.statusCode, 200, cfg.body);
+  assertNoClientSecret(cfg, 'GET /api/config');
+  assert.equal(cfg.json().oidc.clientSecretSet, true);
+
+  // The secret is kept when the settings are saved again without it.
+  const rename = await patchConfig(d.app, { oidc: { name: 'Home SSO' } });
+  assert.equal(rename.statusCode, 200, rename.body);
+  assertNoClientSecret(rename, 'PATCH rename');
+  assert.equal(storedOf(d.dir)?.oidc?.clientSecret, UI_SECRET);
+  assert.deepEqual(await methodsOf(d.app), { password: true, oidc: { name: 'Home SSO' } });
+});
+
+test('AC-6: without a button label the OIDC sign-in is offered as "SSO"', async () => {
+  const d = await startDashboard(UI_SEEDED);
+  const { name: _name, ...oidc } = await uiOidc();
+  const res = await patchConfig(d.app, { authMode: 'local+oidc', oidc });
+  assert.equal(res.statusCode, 200, res.body);
+  assert.equal(res.json().oidc.name, 'SSO');
+  assert.deepEqual(await methodsOf(d.app), { password: true, oidc: { name: 'SSO' } });
+});
+
+test('AC-6: an http issuer answers 400 at oidc.issuer', async () => {
+  const d = await startDashboard(UI_SEEDED);
+  await assertRejected(d, { authMode: 'local+oidc', oidc: await uiOidc({ issuer: 'http://sso.example.com/application/o/dns/' }) }, ['oidc.issuer']);
+});
+
+test('AC-6: scopes without openid answer 400 at oidc.scopes while OIDC is enabled', async () => {
+  const d = await startDashboard(UI_SEEDED);
+  await assertRejected(d, { authMode: 'local+oidc', oidc: await uiOidc({ scopes: ['profile', 'email'] }) }, ['oidc.scopes']);
+});
+
+test('AC-6: allowed groups without a real entry answer 400 at oidc.allowedGroups instead of allowing everyone', async () => {
+  const d = await startDashboard(UI_SEEDED);
+  await assertRejected(d, { authMode: 'local+oidc', oidc: await uiOidc({ allowedGroups: ['', '   '] }) }, ['oidc.allowedGroups']);
+});
+
+// ---------------------------------------------------------------- #61 AC-7
+
+test('AC-7: with OIDC disabled, scopes without openid are saved; enabling OIDC with them answers 400', async () => {
+  const d = await startDashboard(UI_SEEDED);
+  const oidc = await uiOidc({ scopes: ['profile'] });
+  const res = await patchConfig(d.app, { oidc });
+  assert.equal(res.statusCode, 200, res.body);
+  assert.equal(res.json().authMode, 'local');
+  assert.deepEqual(res.json().oidc.scopes, ['profile']);
+  assert.deepEqual(storedOf(d.dir)?.oidc?.scopes, ['profile']);
+
+  // OIDC stays off: not offered, routes inactive.
+  assert.deepEqual(await methodsOf(d.app), { password: true, oidc: null });
+  assert.equal((await d.app.inject({ method: 'GET', url: '/api/auth/oidc/start' })).statusCode, 404);
+
+  await assertRejected(d, { authMode: 'local+oidc' }, ['oidc.scopes']);
+});
+
+// ---------------------------------------------------------------- #61 AC-10
+
+test('AC-10: with request logging at info the logged callback URL contains neither code nor state', async () => {
+  const dir = tempDir();
+  const store = new ConfigStore(dir);
+  store.save({ ...structuredClone(UI_SEEDED), logLevel: 'info', authMode: 'local+oidc', oidc: await uiOidc() } as unknown as StoredConfig);
+  store.close();
+
+  const secrets = ['authcode-Xq81Zr5Lp0', 'state-Mv27Hc94Td', 'authcode-Bn40Yt7Kw3', 'state-Gs15Pe62Rj', 'state-Wd93Lc08Fv'];
+  const urls = [
+    `/api/auth/oidc/callback?code=${secrets[0]}&state=${secrets[1]}`,
+    `/api/auth/oidc/callback?state=${secrets[3]}&iss=https%3A%2F%2Fsso.example.com&code=${secrets[2]}`,
+    `/api/auth/oidc/callback?error=access_denied&state=${secrets[4]}`,
+  ];
+  // Fastify writes its log to stdout, so the app runs in a child process whose output is captured.
+  const appModule = new URL('../src/app.ts', import.meta.url).href;
+  const script = `
+    const { buildApp } = await import(${JSON.stringify(appModule)});
+    const dir = ${JSON.stringify(dir)};
+    const built = await buildApp({ env: { DATA_DIR: dir }, dataDir: dir, start: false, version: '0.0.0-test' });
+    for (const url of ${JSON.stringify(urls)}) {
+      await built.app.inject({ method: 'GET', url, headers: { 'sec-fetch-site': 'cross-site' } });
+    }
+    await built.close();
+  `;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    env: { PATH: process.env.PATH ?? '' },
+    encoding: 'utf8',
+    timeout: 60_000,
+  });
+  const output = `${child.stdout}\n${child.stderr}`;
+  assert.equal(child.status, 0, `the app process failed: ${output}`);
+  assert.ok(output.includes('/api/auth/oidc/callback'), `the request log must still show the callback path: ${output}`);
+  for (const value of secrets) assert.ok(!output.includes(value), `the log contains "${value}": ${output}`);
 });

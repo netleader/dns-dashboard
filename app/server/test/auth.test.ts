@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import Fastify, { type FastifyInstance, type LightMyRequestResponse } from 'fastify';
+import { buildApp as buildDashboard } from '../src/app.ts';
+import { ConfigStore, type StoredConfig } from '../src/config-store.ts';
 import { registerHealth } from '../src/health.ts';
 import { registerSecurity } from '../src/security.ts';
 
@@ -888,5 +890,300 @@ test('AC-8: with local credentials and OIDC the throttle blocks after 5 failures
     );
   } finally {
     await app.close();
+  }
+});
+
+// ================================================================ Ticket #61: sign-in configured in the store
+// Public interface used here (decisions recorded on the ticket):
+//   buildApp({ env, dataDir, start: false }) from app.ts (the whole app; an empty store without DNS1_URL starts in
+//     setup mode). POST /api/setup { mode: 'local', username, password } creates the local account (scrypt hash in
+//     the store) and answers with a session cookie.
+//   Stored config: `authMode` ('local' | 'oidc' | 'local+oidc' | 'none'), `auth` (local account), `oidc`, `sessionDays`.
+//     A stored `auth: { username, password }` from #59 (plain) is still accepted.
+//   POST /api/config/account { currentPassword, username?, newPassword? } (signed in) changes the local account:
+//     -> 200 { ok: true, username }; the response may set a fresh session cookie for the caller.
+//     -> 400 { errors: [{ path, message }] }: wrong current password at 'currentPassword', a new password shorter
+//        than 12 characters at 'newPassword'. Nothing changes.
+//     A successful change invalidates all other sessions.
+//   PATCH /api/config cannot change the local account (400 with an error path starting with 'auth').
+//   PATCH /api/config { sessionDays } (1..365, else 400 at 'sessionDays') applies live to new sessions.
+
+const STORE_ADMIN: Auth = { username: 'dash-admin', password: 'store-pw-Lm47Qz9w' };
+
+/** A stored config with servers and the #59-style local account. */
+const SEEDED: StoredConfig & { authMode: string } = {
+  servers: [{ id: 'dns1', name: 'Alpha', url: 'http://192.0.2.11', color: '#199e70' }],
+  origin: 'auto',
+  pollInterval: 10,
+  querylogPollInterval: 5,
+  historyRawDays: 7,
+  historyHourlyDays: 365,
+  dnsProbeDomain: 'probe.example.com',
+  dnsProbeInterval: 60,
+  updateCheckUrl: 'https://releases.example.com/version.json',
+  authMode: 'local',
+  auth: { username: STORE_ADMIN.username, password: STORE_ADMIN.password },
+  sessionDays: 30,
+  logLevel: 'warn',
+  dockerHost: 'unix:///var/run/docker.sock',
+};
+
+const dashboards: Array<() => Promise<void>> = [];
+after(async () => {
+  for (const c of dashboards.splice(0)) await c().catch(() => undefined);
+});
+
+interface Dashboard {
+  app: FastifyInstance;
+  dir: string;
+  close: () => Promise<void>;
+}
+
+/** Starts the whole app (timers off) on a data dir, optionally seeded with a stored config; env holds DATA_DIR only. */
+async function startDashboard(opts: { cfg?: object; dir?: string } = {}): Promise<Dashboard> {
+  const dir = opts.dir ?? tempDir();
+  if (opts.cfg) {
+    const store = new ConfigStore(dir);
+    store.save(structuredClone(opts.cfg) as StoredConfig);
+    store.close();
+  }
+  const built = await buildDashboard({ env: { DATA_DIR: dir } as NodeJS.ProcessEnv, dataDir: dir, start: false, version: '0.0.0-test' });
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    await built.close();
+  };
+  dashboards.push(close);
+  return { app: built.app, dir, close };
+}
+
+/** Starts the app on an empty data dir and creates the local account through the first-run setup. */
+async function setUpLocal(account: Auth = STORE_ADMIN): Promise<Dashboard & { cookie: string }> {
+  const d = await startDashboard();
+  const res = await d.app.inject({
+    method: 'POST',
+    url: '/api/setup',
+    payload: { mode: 'local', username: account.username, password: account.password },
+    headers: { 'sec-fetch-site': 'same-origin' },
+  });
+  assert.equal(res.statusCode, 200, `setup failed: ${res.statusCode} ${res.body}`);
+  const c = sessionCookie(res);
+  assert.ok(c && c.value !== '', 'setup must set the session cookie');
+  return { ...d, cookie: c.value };
+}
+
+const getConfigAs = (app: FastifyInstance, headers: Record<string, string>, ip?: string) =>
+  app.inject({ method: 'GET', url: '/api/config', headers, remoteAddress: ip });
+
+const changeAccount = (app: FastifyInstance, cookie: string, body: object) =>
+  app.inject({
+    method: 'POST',
+    url: '/api/config/account',
+    payload: body,
+    headers: { ...withCookie(cookie), 'sec-fetch-site': 'same-origin' },
+  });
+
+/** Whether a session cookie is (still) signed in. */
+async function signedIn(app: FastifyInstance, cookie: string): Promise<boolean> {
+  const res = await session(app, withCookie(cookie));
+  assert.equal(res.statusCode, 200, res.body);
+  return (jsonOf(res) as { authenticated: boolean }).authenticated;
+}
+
+function errorPaths(res: Res): string[] {
+  const body = jsonOf(res) as { errors?: Array<{ path: string; message: string }> };
+  assert.ok(Array.isArray(body.errors), `expected { errors: [...] }: ${res.body}`);
+  return body.errors.map((e) => e.path);
+}
+
+// ---------------------------------------------------------------- #61 AC-4
+
+test('AC-4: with the local account from the store, form sign-in succeeds or fails exactly as before', async () => {
+  const d = await setUpLocal();
+  const ok = await login(d.app, { username: STORE_ADMIN.username, password: STORE_ADMIN.password }, { ip: '198.51.100.40' });
+  assert.equal(ok.statusCode, 200, ok.body);
+  assert.deepEqual(jsonOf(ok), { ok: true, username: STORE_ADMIN.username });
+  const c = sessionCookie(ok);
+  assert.ok(c && c.value.length >= 43);
+  assert.equal(c.attrs.get('httponly'), true);
+  assert.equal(String(c.attrs.get('samesite')).toLowerCase(), 'strict');
+  assert.equal(c.attrs.get('path'), '/');
+  assert.equal(c.attrs.get('max-age'), String(30 * 86_400), 'default session lifetime of 30 days');
+  assert.equal(await signedIn(d.app, c.value), true);
+
+  const cases: Array<[string, unknown]> = [
+    ['wrong password', { username: STORE_ADMIN.username, password: 'store-pw-Lm47Qz9x' }],
+    ['wrong username', { username: 'dash-admin2', password: STORE_ADMIN.password }],
+    ['password prefix', { username: STORE_ADMIN.username, password: 'store-pw' }],
+    ['empty object', {}],
+    ['non-string fields', { username: 1, password: [STORE_ADMIN.password] }],
+  ];
+  let n = 0;
+  for (const [label, body] of cases) {
+    const res = await login(d.app, body, { ip: `198.51.100.${50 + ++n}` });
+    assert.equal(res.statusCode, 401, `${label}: ${res.body}`);
+    assert.deepEqual(jsonOf(res), { error: 'Invalid username or password' }, label);
+    assert.equal(res.headers['www-authenticate'], undefined, label);
+    assertNoSessionSet(res);
+  }
+});
+
+test('AC-4: with the local account from the store, Basic Auth succeeds or fails exactly as before', async () => {
+  const d = await setUpLocal();
+  const ok = await getConfigAs(d.app, { authorization: basic(STORE_ADMIN.username, STORE_ADMIN.password) });
+  assert.equal(ok.statusCode, 200, ok.body);
+
+  let n = 0;
+  for (const header of [
+    basic(STORE_ADMIN.username, 'nope'),
+    basic('someone', STORE_ADMIN.password),
+    basic(STORE_ADMIN.username, ''),
+    'Basic !!!garbage!!!',
+  ]) {
+    assertUnauthorized(await getConfigAs(d.app, { authorization: header }, `198.51.100.${60 + ++n}`));
+  }
+  assertUnauthorized(await getConfigAs(d.app, {}));
+});
+
+test('AC-4: with the local account from the store, 5 failed checks (form and Basic) block the address with 429', async () => {
+  const d = await setUpLocal();
+  for (let i = 0; i < 3; i++) {
+    const res = await login(d.app, { username: STORE_ADMIN.username, password: 'wrong-password' }, { ip: IP });
+    assert.equal(res.statusCode, 401, res.body);
+  }
+  for (let i = 0; i < 2; i++) {
+    assertUnauthorized(await getConfigAs(d.app, { authorization: basic(STORE_ADMIN.username, 'wrong-password') }, IP));
+  }
+
+  // Even the right password is refused now, with Retry-After close to the 15-minute window.
+  const blocked = await login(d.app, { username: STORE_ADMIN.username, password: STORE_ADMIN.password }, { ip: IP });
+  assert.equal(blocked.statusCode, 429, blocked.body);
+  const wait = Number(blocked.headers['retry-after']);
+  assert.ok(Number.isInteger(wait) && wait > 14 * 60 && wait <= 15 * 60, `Retry-After ${String(blocked.headers['retry-after'])}`);
+  assertNoSessionSet(blocked);
+  const blockedBasic = await getConfigAs(d.app, { authorization: basic(STORE_ADMIN.username, STORE_ADMIN.password) }, IP);
+  assert.equal(blockedBasic.statusCode, 429, blockedBasic.body);
+
+  // Another address is not blocked.
+  const other = await login(d.app, { username: STORE_ADMIN.username, password: STORE_ADMIN.password }, { ip: OTHER_IP });
+  assert.equal(other.statusCode, 200, other.body);
+});
+
+// ---------------------------------------------------------------- #61 AC-5
+
+const NEW_PASSWORD = 'changed-pw-Rv62Nd8q';
+
+test('AC-5: a password change with a wrong current password answers 400 and changes nothing', async () => {
+  const d = await setUpLocal();
+  const res = await changeAccount(d.app, d.cookie, { currentPassword: 'not-the-password-1', newPassword: NEW_PASSWORD });
+  assert.equal(res.statusCode, 400, res.body);
+  assert.deepEqual(errorPaths(res), ['currentPassword']);
+  assert.ok(!res.body.includes(NEW_PASSWORD), 'errors never echo a password');
+
+  // A new password shorter than 12 characters is refused even with the right current password.
+  const short = await changeAccount(d.app, d.cookie, { currentPassword: STORE_ADMIN.password, newPassword: 'short-pw-11' });
+  assert.equal(short.statusCode, 400, short.body);
+  assert.deepEqual(errorPaths(short), ['newPassword']);
+
+  assert.equal(await signedIn(d.app, d.cookie), true, 'the session is untouched');
+  const old = await login(d.app, { username: STORE_ADMIN.username, password: STORE_ADMIN.password }, { ip: '198.51.100.70' });
+  assert.equal(old.statusCode, 200, 'the old password still works');
+  const fresh = await login(d.app, { username: STORE_ADMIN.username, password: NEW_PASSWORD }, { ip: '198.51.100.71' });
+  assert.equal(fresh.statusCode, 401, 'the new password was not set');
+  const short2 = await login(d.app, { username: STORE_ADMIN.username, password: 'short-pw-11' }, { ip: '198.51.100.72' });
+  assert.equal(short2.statusCode, 401, 'the short password was not set');
+});
+
+test('AC-5: with the right current password the new password works, the old fails and all other sessions end', async () => {
+  const d = await setUpLocal();
+  const other = await signIn(d.app, STORE_ADMIN, '198.51.100.80');
+  const third = await signIn(d.app, STORE_ADMIN, '198.51.100.81');
+  assert.equal(await signedIn(d.app, other), true);
+
+  const res = await changeAccount(d.app, d.cookie, { currentPassword: STORE_ADMIN.password, newPassword: NEW_PASSWORD });
+  assert.equal(res.statusCode, 200, res.body);
+  assert.ok(!res.body.includes(NEW_PASSWORD), 'the response never contains the password');
+  // The caller stays signed in (with the cookie it holds now); every other session is invalid.
+  const mine = sessionCookie(res)?.value || d.cookie;
+  assert.equal(await signedIn(d.app, mine), true, 'the caller stays signed in');
+  assert.equal(await signedIn(d.app, other), false, 'other sessions are signed out');
+  assert.equal(await signedIn(d.app, third), false, 'other sessions are signed out');
+  assertUnauthorized(await getConfigAs(d.app, withCookie(other)));
+
+  const fresh = await login(d.app, { username: STORE_ADMIN.username, password: NEW_PASSWORD }, { ip: '198.51.100.82' });
+  assert.equal(fresh.statusCode, 200, fresh.body);
+  const old = await login(d.app, { username: STORE_ADMIN.username, password: STORE_ADMIN.password }, { ip: '198.51.100.83' });
+  assert.equal(old.statusCode, 401, 'the old password no longer works');
+  assert.equal((await getConfigAs(d.app, { authorization: basic(STORE_ADMIN.username, NEW_PASSWORD) })).statusCode, 200);
+  assertUnauthorized(await getConfigAs(d.app, { authorization: basic(STORE_ADMIN.username, STORE_ADMIN.password) }, '198.51.100.84'));
+
+  // The new password is stored as a hash, never in plain text.
+  await d.close();
+  for (const { path, data } of filesIn(d.dir)) assert.ok(!data.includes(NEW_PASSWORD), `${path} contains the new password`);
+});
+
+test('AC-5: a username change needs the current password and signs out the other sessions', async () => {
+  const d = await setUpLocal();
+  const other = await signIn(d.app, STORE_ADMIN, '198.51.100.90');
+
+  const wrong = await changeAccount(d.app, d.cookie, { currentPassword: 'not-the-password-1', username: 'new-admin' });
+  assert.equal(wrong.statusCode, 400, wrong.body);
+  assert.deepEqual(errorPaths(wrong), ['currentPassword']);
+  assert.equal((await login(d.app, { username: 'new-admin', password: STORE_ADMIN.password }, { ip: '198.51.100.91' })).statusCode, 401);
+
+  const res = await changeAccount(d.app, d.cookie, { currentPassword: STORE_ADMIN.password, username: 'new-admin' });
+  assert.equal(res.statusCode, 200, res.body);
+  assert.equal(await signedIn(d.app, other), false, 'other sessions are signed out');
+  const renamed = await login(d.app, { username: 'new-admin', password: STORE_ADMIN.password }, { ip: '198.51.100.92' });
+  assert.equal(renamed.statusCode, 200, renamed.body);
+  assert.deepEqual(jsonOf(renamed), { ok: true, username: 'new-admin' });
+  const oldName = await login(d.app, { username: STORE_ADMIN.username, password: STORE_ADMIN.password }, { ip: '198.51.100.93' });
+  assert.equal(oldName.statusCode, 401);
+});
+
+test('AC-5: PATCH /api/config cannot change the local account without the current password', async () => {
+  const d = await startDashboard({ cfg: SEEDED });
+  const admin = { authorization: basic(STORE_ADMIN.username, STORE_ADMIN.password) };
+  for (const auth of [{ password: NEW_PASSWORD }, { username: 'new-admin' }, null]) {
+    const res = await d.app.inject({ method: 'PATCH', url: '/api/config', payload: { auth }, headers: admin });
+    assert.equal(res.statusCode, 400, `${JSON.stringify(auth)}: ${res.body}`);
+    assert.ok(errorPaths(res).some((p) => p === 'auth' || p.startsWith('auth.')), res.body);
+  }
+  assert.equal((await getConfigAs(d.app, admin)).statusCode, 200, 'the old password still works');
+  assertUnauthorized(await getConfigAs(d.app, { authorization: basic(STORE_ADMIN.username, NEW_PASSWORD) }, '198.51.100.95'));
+});
+
+// ---------------------------------------------------------------- #61 AC-11
+
+test('AC-11: a session lifetime outside 1–365 answers 400, a valid one applies to new sessions without restart', async () => {
+  const d = await startDashboard({ cfg: SEEDED });
+  const admin = { authorization: basic(STORE_ADMIN.username, STORE_ADMIN.password) };
+  const patch = (sessionDays: unknown) =>
+    d.app.inject({ method: 'PATCH', url: '/api/config', payload: { sessionDays }, headers: admin });
+
+  const before = await login(d.app, { username: STORE_ADMIN.username, password: STORE_ADMIN.password });
+  assert.equal(sessionCookie(before)?.attrs.get('max-age'), String(30 * 86_400));
+
+  for (const value of [0, 366, -1, 7.5, '7']) {
+    const res = await patch(value);
+    assert.equal(res.statusCode, 400, `${JSON.stringify(value)}: ${res.body}`);
+    assert.deepEqual(errorPaths(res), ['sessionDays'], JSON.stringify(value));
+  }
+  const unchanged = await login(d.app, { username: STORE_ADMIN.username, password: STORE_ADMIN.password });
+  assert.equal(sessionCookie(unchanged)?.attrs.get('max-age'), String(30 * 86_400), 'a refused value changes nothing');
+
+  const ok = await patch(7);
+  assert.equal(ok.statusCode, 200, ok.body);
+  assert.equal((jsonOf(ok) as { sessionDays: number }).sessionDays, 7);
+  const after7 = await login(d.app, { username: STORE_ADMIN.username, password: STORE_ADMIN.password });
+  assert.equal(after7.statusCode, 200, after7.body);
+  assert.equal(sessionCookie(after7)?.attrs.get('max-age'), String(7 * 86_400), 'new sessions use the new lifetime');
+
+  // The range borders are valid.
+  for (const value of [1, 365]) {
+    assert.equal((await patch(value)).statusCode, 200, String(value));
+    const res = await login(d.app, { username: STORE_ADMIN.username, password: STORE_ADMIN.password });
+    assert.equal(sessionCookie(res)?.attrs.get('max-age'), String(value * 86_400));
   }
 });
