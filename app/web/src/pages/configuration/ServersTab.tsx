@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useState } from 'react';
-import { Button, Card, CardHeader, ErrorNote, Skeleton, cx } from '../../components/ui';
-import { ApiError, getJson, postJson, sendJson } from '../../lib/api';
+import { Button, Card, CardHeader, Dot, ErrorNote, Skeleton, type Tone, cx } from '../../components/ui';
+import { ApiError, type Overview, getJson, postJson, sendJson } from '../../lib/api';
 import { t } from '../../lib/i18n';
 
 const MAX_SERVERS = 4;
@@ -353,37 +353,27 @@ function SyncForm({
   saving,
   problems,
   onSave,
+  onCancel,
 }: {
   doc: ConfigDoc;
   servers: ServerDoc[];
   saving: boolean;
   problems: Record<string, string>;
   onSave: (body: Json) => void;
+  onCancel: () => void;
 }) {
   const [url, setUrl] = useState(doc.sync?.url ?? '');
   const [username, setUsername] = useState(doc.sync?.username ?? '');
   const [password, setPassword] = useState('');
   const [removePassword, setRemovePassword] = useState(false);
-  const [removed, setRemoved] = useState(false);
   const [origin, setOrigin] = useState(doc.origin);
   const [test, runTest] = useConnectionTest();
   const originId = useId();
 
-  // Show what was saved (and drop typed secrets) whenever the stored configuration changes.
-  useEffect(() => {
-    setUrl(doc.sync?.url ?? '');
-    setUsername(doc.sync?.username ?? '');
-    setPassword('');
-    setRemovePassword(false);
-    setRemoved(false);
-    setOrigin(doc.origin);
-  }, [doc]);
-
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
     const body: Json = { origin };
-    if (removed) body.sync = null;
-    else if (url !== '' || doc.sync) {
+    if (url !== '' || doc.sync) {
       const sync: Json = { url };
       if (username !== '') sync.username = username;
       else if (doc.sync?.username) sync.username = null;
@@ -394,27 +384,32 @@ function SyncForm({
     onSave(body);
   };
 
+  const checkConnection = () =>
+    runTest({
+      kind: 'sync',
+      url,
+      ...(username !== '' ? { username } : {}),
+      ...(password !== '' ? { password } : {}),
+      ...(doc.sync?.passwordSet && password === '' && !removePassword ? { useStoredPassword: true } : {}),
+    });
+
   return (
-    <form aria-label={t('config.srv.syncTitle')} onSubmit={submit} className="space-y-3 px-5 py-4">
-      {removed ? (
-        <p className="text-sm text-ink-2">{t('config.srv.syncRemoved')}</p>
-      ) : (
-        <div className="grid gap-3 sm:grid-cols-2">
-          <TextInput label={t('config.srv.syncUrl')} value={url} onChange={setUrl} error={problems.url} />
-          <TextInput label={t('config.srv.syncUsername')} value={username} onChange={setUsername} error={problems.username} />
-          <SecretInput
-            label={t('config.srv.syncPassword')}
-            value={password}
-            onChange={setPassword}
-            stored={!!doc.sync?.passwordSet}
-            removed={removePassword}
-            onToggleRemoved={() => setRemovePassword((v) => !v)}
-            removeLabel={t('config.srv.removePassword')}
-            keepLabel={t('config.srv.keepPassword')}
-            error={problems.password}
-          />
-        </div>
-      )}
+    <form aria-label={t('config.srv.syncTitle')} onSubmit={submit} className="space-y-3 border-t border-line px-5 py-4">
+      <div className="grid gap-3 sm:grid-cols-2">
+        <TextInput label={t('config.srv.syncUrl')} value={url} onChange={setUrl} error={problems.url} />
+        <TextInput label={t('config.srv.syncUsername')} value={username} onChange={setUsername} error={problems.username} />
+        <SecretInput
+          label={t('config.srv.syncPassword')}
+          value={password}
+          onChange={setPassword}
+          stored={!!doc.sync?.passwordSet}
+          removed={removePassword}
+          onToggleRemoved={() => setRemovePassword((v) => !v)}
+          removeLabel={t('config.srv.removePassword')}
+          keepLabel={t('config.srv.keepPassword')}
+          error={problems.password}
+        />
+      </div>
       <div className="max-w-xs">
         <label htmlFor={originId} className="mb-1 block text-[13px] font-medium text-ink-2">
           {t('config.srv.origin')}
@@ -432,40 +427,34 @@ function SyncForm({
         <Button type="submit" variant="primary" loading={saving}>
           {saving ? t('config.srv.saving') : t('config.srv.save')}
         </Button>
-        {(doc.sync || url !== '') && (
-          <Button type="button" variant="ghost" onClick={() => setRemoved((v) => !v)}>
-            {removed ? t('config.srv.keepSync') : t('config.srv.removeSync')}
-          </Button>
-        )}
-        {!removed && (
-          <Button
-            type="button"
-            variant="ghost"
-            loading={test.busy}
-            onClick={() =>
-              runTest({
-                kind: 'sync',
-                url,
-                ...(username !== '' ? { username } : {}),
-                ...(password !== '' ? { password } : {}),
-              })
-            }
-          >
-            {test.busy ? t('config.srv.testing') : t('config.srv.test')}
-          </Button>
-        )}
+        <Button type="button" onClick={onCancel}>
+          {t('config.srv.cancel')}
+        </Button>
+        <Button type="button" variant="ghost" loading={test.busy} onClick={checkConnection}>
+          {test.busy ? t('config.srv.testing') : t('config.srv.test')}
+        </Button>
         <TestResult state={test} />
       </div>
     </form>
   );
 }
 
-export function ServersTab() {
+function syncStatusOf(configured: boolean, live: Overview['sync'] | undefined): { tone: Tone; label: string; textClass: string; error?: string } {
+  if (!configured) return { tone: 'neutral', label: '', textClass: 'text-ink-3' };
+  if (!live || !live.configured) return { tone: 'neutral', label: t('config.srv.syncConfigured'), textClass: 'text-ink-3' };
+  if (!live.reachable) return { tone: 'critical', label: t('config.srv.syncUnreachable'), textClass: 'text-critical', error: live.error ?? undefined };
+  if (live.running) return { tone: 'neutral', label: t('config.srv.syncRunning'), textClass: 'text-ink-2' };
+  return { tone: 'good', label: t('config.srv.syncConnected'), textClass: 'text-good' };
+}
+
+export function ServersTab({ o }: { o?: Overview | null }) {
   const [doc, setDoc] = useState<ConfigDoc>();
   const [loadError, setLoadError] = useState<string>();
   /** `null`: no editor; `'new'`: adding; otherwise the id of the server being edited. */
   const [editing, setEditing] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
+  const [editingSync, setEditingSync] = useState(false);
+  const [deletingSync, setDeletingSync] = useState(false);
   const [saving, setSaving] = useState<'server' | 'sync' | 'delete' | null>(null);
   const [problems, setProblems] = useState<Problem[]>([]);
   /** Where the problems belong, to map `servers[i]` back to the form. */
@@ -510,6 +499,22 @@ export function ServersTab() {
   const confirmDelete = async (id: string) => {
     if (await patch('delete', { servers: servers.filter((s) => s.id !== id).map((s) => ({ id: s.id })) })) setDeleting(null);
   };
+
+  const saveSync = async (body: Json) => {
+    if (await patch('sync', body)) setEditingSync(false);
+  };
+
+  const confirmDeleteSync = async () => {
+    if (await patch('sync', { sync: null })) setDeletingSync(false);
+  };
+
+  const originLabel =
+    doc.origin === 'auto' ? t('config.srv.originAuto') : (servers.find((s) => s.id === doc.origin)?.name ?? doc.origin);
+  const syncStatus = syncStatusOf(!!doc.sync, o?.sync);
+  const syncDetails = [
+    ...(doc.sync?.username ? [t('config.srv.syncUser', { username: doc.sync.username })] : []),
+    t('config.srv.syncOrigin', { origin: originLabel }),
+  ];
 
   const index = editing === 'new' ? servers.length : servers.findIndex((s) => s.id === editing);
   const serverProblems = problemScope === 'server' ? errorsFor(problems, `servers[${index}].`) : {};
@@ -615,13 +620,67 @@ export function ServersTab() {
       </Card>
       <Card>
         <CardHeader title={t('config.srv.syncTitle')} />
-        <SyncForm
-          doc={doc}
-          servers={servers}
-          saving={saving === 'sync'}
-          problems={syncProblems}
-          onSave={(body) => void patch('sync', body)}
-        />
+        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2 text-[14px] font-medium text-ink">
+              <Dot tone={syncStatus.tone} className="size-2.5" />
+              <span className="truncate">{doc.sync ? doc.sync.url : t('config.srv.syncNotConfigured')}</span>
+              {syncStatus.label && <span className={cx('text-xs font-normal', syncStatus.textClass)}>· {syncStatus.label}</span>}
+            </div>
+            <div className="truncate text-xs text-ink-3">{syncDetails.join(' · ')}</div>
+            {syncStatus.error && <div className="truncate text-xs text-critical">{syncStatus.error}</div>}
+          </div>
+          {deletingSync ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs text-ink-2">{t('config.srv.syncDeleteAsk')}</span>
+              <Button type="button" variant="danger" loading={saving === 'sync'} onClick={() => void confirmDeleteSync()}>
+                {t('config.srv.syncConfirmDelete')}
+              </Button>
+              <Button type="button" onClick={() => setDeletingSync(false)}>
+                {t('config.srv.cancel')}
+              </Button>
+            </div>
+          ) : (
+            <div className="flex gap-2">
+              <Button
+                type="button"
+                onClick={() => {
+                  setProblems([]);
+                  setDeletingSync(false);
+                  setEditingSync(true);
+                }}
+              >
+                {doc.sync ? t('config.srv.syncEditBtn') : t('config.srv.syncConfigureBtn')}
+              </Button>
+              {doc.sync && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  onClick={() => {
+                    setProblems([]);
+                    setEditingSync(false);
+                    setDeletingSync(true);
+                  }}
+                >
+                  {t('config.srv.removeSync')}
+                </Button>
+              )}
+            </div>
+          )}
+        </div>
+        {editingSync && (
+          <SyncForm
+            doc={doc}
+            servers={servers}
+            saving={saving === 'sync'}
+            problems={syncProblems}
+            onSave={saveSync}
+            onCancel={() => {
+              setEditingSync(false);
+              setProblems([]);
+            }}
+          />
+        )}
         {problemScope === 'sync' && general.length > 0 && (
           <ErrorNote>{t('config.srv.saveError', { error: general.join(' ') })}</ErrorNote>
         )}

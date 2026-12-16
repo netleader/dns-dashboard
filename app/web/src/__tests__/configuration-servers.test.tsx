@@ -31,9 +31,15 @@ import { App } from '../App';
 //     "Cancel"), never `window.confirm`. Confirming sends PATCH api/config with `servers` without that server.
 
 class FakeEventSource {
+  static nextOverview: Json | null = null;
   onerror: ((e: Event) => void) | null = null;
   constructor(public url: string) {}
-  addEventListener() {}
+  addEventListener(type: string, cb: (e: MessageEvent) => void) {
+    if (type === 'overview' && FakeEventSource.nextOverview) {
+      const payload = FakeEventSource.nextOverview;
+      queueMicrotask(() => cb(new MessageEvent('overview', { data: JSON.stringify(payload) })));
+    }
+  }
   removeEventListener() {}
   close() {}
 }
@@ -128,16 +134,31 @@ function applyPatch(state: Json, patch: Json): Json {
 }
 
 const isConfig = (url: string) => /(^|\/)api\/config(\?|$)/.test(url);
+const isConfigTest = (url: string) => /(^|\/)api\/config\/test(\?|$)/.test(url);
+const isOverview = (url: string) => /(^|\/)api\/overview(\?|$)/.test(url);
 
-/** Mocked backend: session check, GET/PATCH api/config; every other request stays pending. */
-function backend(initial: Json, patchAnswer?: (body: Json) => Response | undefined) {
+/** Mocked backend: session check, GET/PATCH api/config, POST api/config/test, optional GET api/overview. */
+function backend(
+  initial: Json,
+  patchAnswer?: (body: Json) => Response | undefined,
+  opts?: { overview?: Json; testAnswer?: (body: Json) => Response },
+) {
   let state = structuredClone(initial);
   const patches: Json[] = [];
+  const tests: Json[] = [];
   const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     const method = (init?.method ?? 'GET').toUpperCase();
     if (/(^|\/)api\/auth\/session(\?|$)/.test(url)) {
       return Promise.resolve(json({ authRequired: false, authenticated: false, username: null, methods: { password: false, oidc: null } }));
+    }
+    if (isOverview(url) && opts?.overview) {
+      return Promise.resolve(json(opts.overview));
+    }
+    if (isConfigTest(url) && method === 'POST') {
+      const body = JSON.parse(String(init?.body)) as Json;
+      tests.push(body);
+      return Promise.resolve(opts?.testAnswer ? opts.testAnswer(body) : json({ ok: true }));
     }
     if (isConfig(url)) {
       if (method === 'GET') return Promise.resolve(json(state));
@@ -153,7 +174,7 @@ function backend(initial: Json, patchAnswer?: (body: Json) => Response | undefin
     return new Promise<Response>(() => undefined);
   });
   vi.stubGlobal('fetch', fetchMock);
-  return { patches };
+  return { patches, tests };
 }
 
 beforeEach(() => {
@@ -161,6 +182,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  FakeEventSource.nextOverview = null;
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -190,6 +212,11 @@ async function itemFor(name: string): Promise<HTMLElement> {
 async function editServer(name: string): Promise<HTMLElement> {
   fireEvent.click(within(await itemFor(name)).getByRole('button', { name: /edit/i }));
   return screen.findByRole('form', { name: /server/i });
+}
+
+async function editSync(): Promise<HTMLElement> {
+  fireEvent.click(screen.getByRole('button', { name: /(edit|configure) sync/i }));
+  return screen.findByRole('form', { name: /sync/i });
 }
 
 function field(form: HTMLElement, label: RegExp): HTMLInputElement {
@@ -234,7 +261,13 @@ test('AC-1: the Servers tab lists servers (name, URL, update method), Sync and o
   expect(gamma.textContent).toContain('http://192.0.2.13');
   expect(gamma.textContent).toMatch(/docker/i);
 
-  const sync = screen.getByRole('form', { name: /sync/i });
+  // Sync is shown as a collapsed summary first, without open form fields.
+  expect(screen.queryByRole('form', { name: /sync/i })).toBeNull();
+  expect(document.body.textContent).toContain('http://192.0.2.30:8080');
+  expect(document.body.textContent).toContain('syncer');
+  expect(document.body.textContent).toContain('Alpha');
+
+  const sync = await editSync();
   expect(field(sync, /^sync url/i).value).toBe('http://192.0.2.30:8080');
   expect(field(sync, /^sync username/i).value).toBe('syncer');
   const syncPassword = field(sync, /^sync password/i);
@@ -351,7 +384,7 @@ test('AC-3: editing the Sync username only sends no Sync password', async () => 
   const { patches } = backend(config());
   await openTab();
 
-  const sync = await screen.findByRole('form', { name: /sync/i });
+  const sync = await editSync();
   await waitFor(() => expect(field(sync, /^sync username/i).value).toBe('syncer'));
   type(sync, /^sync username/i, 'syncer2');
   save(sync);
@@ -359,6 +392,7 @@ test('AC-3: editing the Sync username only sends no Sync password', async () => 
   await waitFor(() => expect(patches).toHaveLength(1));
   expect(patches[0].sync).toMatchObject({ username: 'syncer2' });
   expect(patches[0].sync).not.toHaveProperty('password');
+  await waitFor(() => expect(screen.queryByRole('form', { name: /sync/i })).toBeNull());
 });
 
 // ---------------------------------------------------------------- AC-4
@@ -523,7 +557,8 @@ test('AC-9: setting Sync URL, credentials and origin sends them in one PATCH', a
   const { patches } = backend(cfg);
   await openTab();
 
-  const sync = await screen.findByRole('form', { name: /sync/i });
+  expect(screen.queryByRole('form', { name: /sync/i })).toBeNull();
+  const sync = await editSync();
   expect(field(sync, /^sync url/i).value).toBe('');
   type(sync, /^sync url/i, 'http://192.0.2.30:8080');
   type(sync, /^sync username/i, 'syncer');
@@ -534,18 +569,68 @@ test('AC-9: setting Sync URL, credentials and origin sends them in one PATCH', a
   await waitFor(() => expect(patches).toHaveLength(1));
   expect(patches[0].sync).toEqual({ url: 'http://192.0.2.30:8080', username: 'syncer', password: 'pw-sync-Ws2a' });
   expect(patches[0].origin).toBe('dns3');
-  await waitFor(() => expect(field(screen.getByRole('form', { name: /sync/i }), /^sync password/i).value).toBe(''));
+  await waitFor(() => expect(screen.queryByRole('form', { name: /sync/i })).toBeNull());
+  expect(document.body.textContent).toContain('http://192.0.2.30:8080');
 });
 
-test('AC-9: "Remove Sync" and save sends sync: null', async () => {
+test('AC-9: "Remove Sync" asks for inline confirmation and sends sync: null', async () => {
   const { patches } = backend(config());
   await openTab();
 
-  const sync = await screen.findByRole('form', { name: /sync/i });
-  await waitFor(() => expect(field(sync, /^sync url/i).value).toBe('http://192.0.2.30:8080'));
-  fireEvent.click(within(sync).getByRole('button', { name: /remove sync/i }));
-  save(screen.getByRole('form', { name: /sync/i }));
+  // Cancel first: nothing is sent.
+  fireEvent.click(screen.getByRole('button', { name: /remove sync/i }));
+  fireEvent.click(await screen.findByRole('button', { name: /cancel/i }));
+  expect(patches).toHaveLength(0);
+
+  // Remove and confirm.
+  fireEvent.click(screen.getByRole('button', { name: /remove sync/i }));
+  fireEvent.click(await screen.findByRole('button', { name: /confirm/i }));
 
   await waitFor(() => expect(patches).toHaveLength(1));
   expect(patches[0].sync).toBeNull();
+});
+
+test('Sync connection test uses stored password unless removed or replaced', async () => {
+  const { tests } = backend(config());
+  await openTab();
+
+  const sync = await editSync();
+  const testBtn = () => within(sync).getByRole('button', { name: /test connection/i });
+
+  // With stored password left untouched: sends useStoredPassword: true.
+  fireEvent.click(testBtn());
+  await waitFor(() => expect(tests).toHaveLength(1));
+  expect(tests[0]).toEqual({ kind: 'sync', url: 'http://192.0.2.30:8080', username: 'syncer', useStoredPassword: true });
+
+  // After toggling "Remove password": does not send useStoredPassword.
+  fireEvent.click(within(sync).getByRole('button', { name: /remove password/i }));
+  fireEvent.click(testBtn());
+  await waitFor(() => expect(tests).toHaveLength(2));
+  expect(tests[1]).toEqual({ kind: 'sync', url: 'http://192.0.2.30:8080', username: 'syncer' });
+
+  // After keeping password and typing a new one: sends the typed password without useStoredPassword.
+  fireEvent.click(within(sync).getByRole('button', { name: /keep password/i }));
+  type(sync, /^sync password/i, 'pw-new-sync');
+  fireEvent.click(testBtn());
+  await waitFor(() => expect(tests).toHaveLength(3));
+  expect(tests[2]).toEqual({ kind: 'sync', url: 'http://192.0.2.30:8080', username: 'syncer', password: 'pw-new-sync' });
+});
+
+test('Sync summary shows live status from overview', async () => {
+  FakeEventSource.nextOverview = {
+    updatedAt: Date.now(),
+    originId: 'dns1',
+    servers: [],
+    rolloutOffer: null,
+    rollout: null,
+    combined: {},
+    sync: { configured: true, reachable: true, running: false, error: null, lastSyncAt: null, origin: null, replicas: [] },
+    drift: { checkedAt: Date.now(), differences: 0 },
+    alerts: [],
+  };
+  backend(config());
+  await openTab();
+
+  await waitFor(() => expect(document.body.textContent).toContain('Connected'));
+  expect(screen.queryByRole('form', { name: /sync/i })).toBeNull();
 });

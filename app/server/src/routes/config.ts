@@ -195,6 +195,8 @@ export function registerConfigRoutes(app: FastifyInstance, d: Deps) {
     let password = typeof b.password === 'string' && b.password !== '' ? b.password : undefined;
     if (password === undefined && typeof b.serverId === 'string') {
       password = d.current().servers.find((s) => s.id === b.serverId)?.password;
+    } else if (password === undefined && b.kind === 'sync' && b.useStoredPassword === true) {
+      password = d.current().sync?.password;
     }
     return checkConnection(b.kind, b.url, username, password);
   });
