@@ -63,9 +63,19 @@ poller.on('update', () => void updater.refreshImages());
 const app = Fastify({ logger: { level: config.logLevel } });
 
 registerHealth(app, { version });
-registerSecurity(app, { auth: config.auth, dataDir: config.dataDir, sessionDays: config.sessionDays ?? DEFAULT_SESSION_DAYS });
-if (!config.auth) {
-  console.warn('AUTH_USERNAME/AUTH_PASSWORD are not set: the dashboard is open to everyone who can reach it. Use a reverse proxy with authentication or set them.');
+registerSecurity(app, {
+  auth: config.auth,
+  oidc: config.oidc,
+  dataDir: config.dataDir,
+  sessionDays: config.sessionDays ?? DEFAULT_SESSION_DAYS,
+});
+if (!config.auth && !config.oidc) {
+  console.warn(
+    'Neither AUTH_USERNAME/AUTH_PASSWORD nor OIDC_* are set: the dashboard is open to everyone who can reach it. Use a reverse proxy with authentication or set them.',
+  );
+}
+if (config.oidc) {
+  console.log(`OIDC sign-in enabled (issuer ${redactUrl(config.oidc.issuer)}, redirect URI ${config.oidc.publicUrl}/api/auth/oidc/callback)`);
 }
 
 await registerApi(app, {

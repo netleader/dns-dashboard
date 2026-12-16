@@ -42,6 +42,8 @@ export interface AppConfig {
   port: number;
   /** Optional built-in sign-in (session cookie; Basic Auth stays accepted for API clients). */
   auth?: { username: string; password: string };
+  /** Optional sign-in through OpenID Connect; set when OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET and PUBLIC_URL are set. */
+  oidc?: OidcConfig;
   /** Lifetime of a sign-in session in days; loadConfig always sets it, DEFAULT_SESSION_DAYS applies if absent. */
   sessionDays?: number;
   logLevel: string;
@@ -49,8 +51,25 @@ export interface AppConfig {
   dockerHost?: string;
 }
 
+export interface OidcConfig {
+  /** Issuer URL exactly as configured (the ID token's `iss` must match it, including a trailing slash). */
+  issuer: string;
+  clientId: string;
+  /** A secret: never log it, echo it in errors or send it to the browser. */
+  clientSecret: string;
+  /** External base URL of the dashboard without a trailing slash. */
+  publicUrl: string;
+  /** Label of the sign-in button. */
+  name: string;
+  scopes: string[];
+  /** When set, the ID token's `groups` claim must contain at least one of these. */
+  allowedGroups?: string[];
+}
+
 export const DEFAULT_DOCKER_HOST = 'unix:///var/run/docker.sock';
 export const DEFAULT_SESSION_DAYS = 30;
+export const DEFAULT_OIDC_NAME = 'SSO';
+export const DEFAULT_OIDC_SCOPES = ['openid', 'profile', 'email'];
 export const DEFAULT_UPDATE_CHECK_URL = 'https://static.adtidy.org/adguardhome/release/version.json';
 const DEFAULT_COLORS = ['#199e70', '#9085e9', '#e66767', '#c98500'];
 const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'];
@@ -135,6 +154,57 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     return { username, password };
   };
 
+  /** OIDC sign-in: enabled when the issuer, client id, client secret and PUBLIC_URL are all set. */
+  const loadOidc = (): OidcConfig | undefined => {
+    const before = errors.length;
+    const issuerRaw = read('OIDC_ISSUER');
+    const clientId = str('OIDC_CLIENT_ID');
+    const clientSecret = str('OIDC_CLIENT_SECRET');
+    const publicUrl = url('PUBLIC_URL');
+
+    if (issuerRaw) {
+      let ok = false;
+      try {
+        ok = new URL(issuerRaw.value).protocol === 'https:';
+      } catch {
+        // handled below
+      }
+      if (!ok) {
+        const display = issuerRaw.fromFile ? '(value from file)' : `"${redactUrl(issuerRaw.value)}"`;
+        errors.push(`OIDC_ISSUER: invalid URL ${display} (must be an https: URL)`);
+      }
+    }
+
+    let scopes = DEFAULT_OIDC_SCOPES;
+    const scopesRaw = read('OIDC_SCOPES');
+    if (scopesRaw) {
+      scopes = scopesRaw.value.split(/\s+/).filter((s) => s !== '');
+      if (!scopes.includes('openid')) errors.push(`OIDC_SCOPES: invalid value ${shown(scopesRaw)}, must contain "openid"`);
+    }
+
+    const groupsRaw = str('OIDC_ALLOWED_GROUPS');
+    const allowedGroups = groupsRaw?.split(',').map((g) => g.trim()).filter((g) => g !== '');
+    const name = str('OIDC_NAME') ?? DEFAULT_OIDC_NAME;
+
+    const required = { OIDC_ISSUER: issuerRaw, OIDC_CLIENT_ID: clientId, OIDC_CLIENT_SECRET: clientSecret };
+    if (Object.values(required).every((v) => v === undefined)) return undefined;
+    const missing = Object.entries(required).filter(([, v]) => v === undefined).map(([k]) => k);
+    if (!isSet('PUBLIC_URL')) missing.push('PUBLIC_URL');
+    if (missing.length > 0) {
+      errors.push(`OIDC is only partially configured; also set ${missing.join(', ')}`);
+    }
+    if (errors.length > before || !issuerRaw || !clientId || !clientSecret || !publicUrl) return undefined;
+    return {
+      issuer: issuerRaw.value,
+      clientId,
+      clientSecret,
+      publicUrl,
+      name,
+      scopes,
+      ...(allowedGroups !== undefined && allowedGroups.length > 0 ? { allowedGroups } : {}),
+    };
+  };
+
   // Servers: DNS1..DNS4, no gaps.
   const servers: ServerConfig[] = [];
   const isSet = (name: string) => (env[name] ?? '').trim() !== '' || (env[`${name}_FILE`] ?? '').trim() !== '';
@@ -206,6 +276,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       ? { username: authCreds.username, password: authCreds.password }
       : undefined;
 
+  const oidc = loadOidc();
+
   const levelRaw = read('LOG_LEVEL');
   let logLevel = 'warn';
   if (levelRaw) {
@@ -244,6 +316,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     dataDir,
     port,
     auth,
+    ...(oidc !== undefined ? { oidc } : {}),
     sessionDays,
     logLevel,
     dockerHost,

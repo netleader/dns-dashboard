@@ -131,12 +131,24 @@ export class ApiError extends Error {
   }
 }
 
+/** Sign-in methods the server offers (part of `GET api/auth/session`). */
+export interface AuthMethods {
+  /** Local username/password sign-in. */
+  password: boolean;
+  /** OpenID Connect single sign-on with the button label, or null when not configured. */
+  oidc: { name: string } | null;
+}
+
 /** `GET api/auth/session`. */
 export interface AuthSession {
   authRequired: boolean;
   authenticated: boolean;
   username: string | null;
+  methods: AuthMethods;
 }
+
+/** Starts the OIDC sign-in (a full page navigation, relative like the other API paths). */
+export const OIDC_START_PATH = 'api/auth/oidc/start';
 
 const unauthorizedListeners = new Set<() => void>();
 
