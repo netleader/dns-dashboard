@@ -115,8 +115,8 @@ export class DockerClient {
   }
 
   /** Resolves when the Docker API answers `GET /_ping`. */
-  async ping(): Promise<void> {
-    await this.request('GET', '/_ping');
+  async ping(timeoutMs?: number): Promise<void> {
+    await this.request('GET', '/_ping', undefined, timeoutMs);
   }
 }
 

@@ -1,10 +1,10 @@
 import { chmodSync, closeSync, mkdirSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { AppConfig } from './config.ts';
+import { ADVANCED_RANGES, type AdvancedKey, type AppConfig, LOG_LEVELS, isValidDockerHost } from './config.ts';
 
 /** Everything that is configurable at runtime; `dataDir` and `port` stay Docker/environment basics. */
-export type StoredConfig = Omit<AppConfig, 'dataDir' | 'port'>;
+export type StoredConfig = Omit<AppConfig, 'dataDir' | 'port' | AdvancedKey> & Partial<Pick<AppConfig, AdvancedKey>>;
 
 export interface ConfigProblem {
   path: string;
@@ -12,7 +12,6 @@ export interface ConfigProblem {
 }
 
 const SCHEMA_VERSION = 1;
-const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'];
 const SERVER_IDS = ['dns1', 'dns2', 'dns3', 'dns4'];
 
 /** Persistent configuration: one JSON document (with a schema version) in `<dataDir>/config.db`, readable by the owner only. */
@@ -155,24 +154,19 @@ export function validateConfig(cfg: unknown): ConfigProblem[] {
     err('origin', `Must be one of: ${['auto', ...serverIds].join(', ')}`);
   }
 
-  int('pollInterval', cfg.pollInterval, 3, 300);
-  int('querylogPollInterval', cfg.querylogPollInterval, 2, 300);
-  int('historyRawDays', cfg.historyRawDays, 1, 90);
-  int('historyHourlyDays', cfg.historyHourlyDays, 7, 1825);
-  int('dnsProbeInterval', cfg.dnsProbeInterval, 10, 3600);
+  // Advanced options are optional: absent means the default.
+  for (const key of Object.keys(ADVANCED_RANGES) as Array<keyof typeof ADVANCED_RANGES>) {
+    const [min, max] = ADVANCED_RANGES[key];
+    int(key, cfg[key], min, max, false);
+  }
   int('sessionDays', cfg.sessionDays, 1, 365, false);
-  text('dnsProbeDomain', cfg.dnsProbeDomain, true);
-  url('updateCheckUrl', cfg.updateCheckUrl, true);
-
-  if (typeof cfg.logLevel !== 'string' || !LOG_LEVELS.includes(cfg.logLevel)) {
+  if (cfg.dnsProbeDomain !== undefined) text('dnsProbeDomain', cfg.dnsProbeDomain, true);
+  if (cfg.updateCheckUrl !== undefined) url('updateCheckUrl', cfg.updateCheckUrl, true);
+  if (cfg.logLevel !== undefined && (typeof cfg.logLevel !== 'string' || !LOG_LEVELS.includes(cfg.logLevel))) {
     err('logLevel', `Must be one of: ${LOG_LEVELS.join(', ')}`);
   }
-
-  if (cfg.dockerHost !== undefined) {
-    const v = cfg.dockerHost;
-    const tcp = typeof v === 'string' ? /^tcp:\/\/([^/:\s]+|\[[0-9a-fA-F:.]+\]):(\d{1,5})$/.exec(v) : null;
-    const ok = typeof v === 'string' && (/^unix:\/\/\/.+/.test(v) || (tcp !== null && Number(tcp[2]) >= 1 && Number(tcp[2]) <= 65535));
-    if (!ok) err('dockerHost', 'Must be unix:///path or tcp://host:port');
+  if (cfg.dockerHost !== undefined && !isValidDockerHost(cfg.dockerHost)) {
+    err('dockerHost', 'Must be unix:///path or tcp://host:port');
   }
 
   if (cfg.auth !== undefined && cfg.auth !== null) {

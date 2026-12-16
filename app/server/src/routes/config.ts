@@ -1,6 +1,10 @@
 import type { FastifyInstance } from 'fastify';
-import { DEFAULT_COLORS } from '../config.ts';
+import { ADVANCED_DEFAULTS, DEFAULT_COLORS, isValidDockerHost } from '../config.ts';
+import { DockerClient } from '../docker.ts';
+import { errorMessage } from '../http.ts';
 import { type ConfigProblem, type StoredConfig, nextServerId, validateConfig } from '../config-store.ts';
+
+const DOCKER_TEST_TIMEOUT_MS = 5_000;
 
 export type ConfigSource = 'store' | 'environment';
 
@@ -51,6 +55,7 @@ export function publicConfig(source: ConfigSource, cfg: StoredConfig) {
   return {
     source,
     ...rest,
+    defaults: ADVANCED_DEFAULTS,
     servers: servers.map(({ password, updateToken, ...s }) => ({ ...s, passwordSet: present(password), updateTokenSet: present(updateToken) })),
     ...(sync ? { sync: (({ password, ...s }) => ({ ...s, passwordSet: present(password) }))(sync) } : {}),
     ...(auth ? { auth: (({ password, ...a }) => ({ ...a, passwordSet: present(password) }))(auth) } : {}),
@@ -136,9 +141,25 @@ export function registerConfigRoutes(app: FastifyInstance, d: Deps) {
       d.apply(config as StoredConfig);
     } catch {
       // The cause may mention configured values, so it is neither returned nor logged.
+      app.log.error('The configuration could not be applied; the previous configuration is still active');
       return reply.code(500).send({ error: 'The configuration could not be applied; the previous configuration is still active' });
     }
     const { source, config: applied } = d.current();
     return publicConfig(source, applied);
+  });
+
+  /** Checks a connection without saving anything; the answer is always 200 with `{ ok }` or `{ ok: false, error }`. */
+  app.post('/api/config/test', async (req, reply) => {
+    const body = isObject(req.body) ? req.body : {};
+    if (body.kind !== 'docker') return reply.code(400).send({ errors: [{ path: 'kind', message: 'Unknown kind of connection check' }] });
+    if (!isValidDockerHost(body.dockerHost)) {
+      return { ok: false, error: 'The Docker host must be unix:///path or tcp://host:port' };
+    }
+    try {
+      await new DockerClient(body.dockerHost as string).ping(DOCKER_TEST_TIMEOUT_MS);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: errorMessage(err) || 'The Docker API did not answer' };
+    }
   });
 }
