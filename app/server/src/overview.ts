@@ -55,11 +55,13 @@ export class OverviewBuilder {
   private readonly poller: Poller;
   private readonly stats?: StatsQueries;
   private readonly rollout?: Rollout;
+  private readonly version?: string;
 
-  constructor(poller: Poller, stats?: StatsQueries, rollout?: Rollout) {
+  constructor(poller: Poller, stats?: StatsQueries, rollout?: Rollout, version?: string) {
     this.poller = poller;
     this.stats = stats;
     this.rollout = rollout;
+    this.version = version;
   }
 
   build(now = Date.now()) {
@@ -82,6 +84,7 @@ export class OverviewBuilder {
     const servers = poller.servers.map((s) => serverSummary(s, originId, now, poller.latestRelease));
     return {
       updatedAt: now,
+      ...(this.version ? { version: this.version } : {}),
       originId,
       servers,
       rolloutOffer: rolloutOffer(servers),

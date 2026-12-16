@@ -466,7 +466,9 @@ test('AC-8: without a password but with useStoredPassword the stored Sync passwo
 
 test('AC-9: saving Sync settings and an origin applies them live; removing Sync makes it not configured', async () => {
   const s = await start(BASE);
-  assert.equal((await getJson(s.app, '/api/overview')).sync.configured, false);
+  const overview = await getJson(s.app, '/api/overview');
+  assert.equal(overview.sync.configured, false);
+  assert.equal(overview.version, '0.0.0-test');
 
   const syncPassword = 'pw-sync-Ee9k';
   const res = await patchOk(s.app, {
