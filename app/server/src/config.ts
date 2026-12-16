@@ -72,7 +72,45 @@ export const DEFAULT_OIDC_NAME = 'SSO';
 export const DEFAULT_OIDC_SCOPES = ['openid', 'profile', 'email'];
 export const DEFAULT_UPDATE_CHECK_URL = 'https://static.adtidy.org/adguardhome/release/version.json';
 export const DEFAULT_COLORS = ['#199e70', '#9085e9', '#e66767', '#c98500'];
-const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'];
+export const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'];
+export const DEFAULT_DNS_PROBE_DOMAIN = 'example.com';
+export const DEFAULT_LOG_LEVEL = 'warn';
+
+/** Allowed integer range `[min, max]` of the numeric advanced options (shared by loadConfig and the stored-config validation). */
+export const ADVANCED_RANGES = {
+  pollInterval: [3, 300],
+  querylogPollInterval: [2, 300],
+  historyRawDays: [1, 90],
+  historyHourlyDays: [7, 1825],
+  dnsProbeInterval: [10, 3600],
+} as const;
+
+/** The advanced options: optional in the stored configuration, where an absent one means its default. */
+export const ADVANCED_DEFAULTS = {
+  pollInterval: 10,
+  querylogPollInterval: 5,
+  historyRawDays: 7,
+  historyHourlyDays: 365,
+  dnsProbeDomain: DEFAULT_DNS_PROBE_DOMAIN,
+  dnsProbeInterval: 60,
+  updateCheckUrl: DEFAULT_UPDATE_CHECK_URL,
+  dockerHost: DEFAULT_DOCKER_HOST,
+  logLevel: DEFAULT_LOG_LEVEL,
+};
+export type AdvancedKey = keyof typeof ADVANCED_DEFAULTS;
+
+/** True for `unix:///path` and `tcp://host:port` (port 1..65535). */
+export function isValidDockerHost(v: unknown): boolean {
+  if (typeof v !== 'string') return false;
+  if (/^unix:\/\/\/.+/.test(v)) return true;
+  const tcp = /^tcp:\/\/([^/:\s]+|\[[0-9a-fA-F:.]+\]):(\d{1,5})$/.exec(v);
+  return tcp !== null && Number(tcp[2]) >= 1 && Number(tcp[2]) <= 65535;
+}
+
+/** Fills the advanced options a stored configuration leaves out with their defaults. */
+export function withDefaults<T extends Partial<typeof ADVANCED_DEFAULTS>>(cfg: T): T & typeof ADVANCED_DEFAULTS {
+  return { ...ADVANCED_DEFAULTS, ...cfg };
+}
 
 interface Raw {
   value: string;
@@ -261,11 +299,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     errors.push(`ORIGIN: invalid value ${shown(originRaw)}, expected one of: ${ids}`);
   }
 
-  const pollInterval = int('POLL_INTERVAL', 10, 3, 300);
-  const querylogPollInterval = int('QUERYLOG_POLL_INTERVAL', 5, 2, 300);
-  const historyRawDays = int('HISTORY_RAW_DAYS', 7, 1, 90);
-  const historyHourlyDays = int('HISTORY_HOURLY_DAYS', 365, 7, 1825);
-  const dnsProbeInterval = int('DNS_PROBE_INTERVAL', 60, 10, 3600);
+  const R = ADVANCED_RANGES;
+  const pollInterval = int('POLL_INTERVAL', ADVANCED_DEFAULTS.pollInterval, ...R.pollInterval);
+  const querylogPollInterval = int('QUERYLOG_POLL_INTERVAL', ADVANCED_DEFAULTS.querylogPollInterval, ...R.querylogPollInterval);
+  const historyRawDays = int('HISTORY_RAW_DAYS', ADVANCED_DEFAULTS.historyRawDays, ...R.historyRawDays);
+  const historyHourlyDays = int('HISTORY_HOURLY_DAYS', ADVANCED_DEFAULTS.historyHourlyDays, ...R.historyHourlyDays);
+  const dnsProbeInterval = int('DNS_PROBE_INTERVAL', ADVANCED_DEFAULTS.dnsProbeInterval, ...R.dnsProbeInterval);
   const port = int('PORT', 8099, 1, 65535);
 
   const sessionDays = int('SESSION_DAYS', DEFAULT_SESSION_DAYS, 1, 365);
@@ -279,7 +318,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const oidc = loadOidc();
 
   const levelRaw = read('LOG_LEVEL');
-  let logLevel = 'warn';
+  let logLevel = DEFAULT_LOG_LEVEL;
   if (levelRaw) {
     if (LOG_LEVELS.includes(levelRaw.value)) logLevel = levelRaw.value;
     else errors.push(`LOG_LEVEL: invalid value ${shown(levelRaw)}, expected one of: ${LOG_LEVELS.join(', ')}`);
@@ -289,15 +328,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const dockerRaw = read('DOCKER_HOST');
   if (dockerRaw) {
     const v = dockerRaw.value;
-    const unixOk = /^unix:\/\/\/.+/.test(v);
-    const tcp = /^tcp:\/\/([^/:\s]+|\[[0-9a-fA-F:.]+\]):(\d{1,5})$/.exec(v);
-    const tcpOk = tcp !== null && Number(tcp[2]) >= 1 && Number(tcp[2]) <= 65535;
-    if (unixOk || tcpOk) dockerHost = v;
+    if (isValidDockerHost(v)) dockerHost = v;
     else errors.push(`DOCKER_HOST: invalid value ${shown(dockerRaw)}, expected unix:///path or tcp://host:port`);
   }
 
   const updateCheckUrl = url('UPDATE_CHECK_URL') ?? DEFAULT_UPDATE_CHECK_URL;
-  const dnsProbeDomain = str('DNS_PROBE_DOMAIN') ?? 'example.com';
+  const dnsProbeDomain = str('DNS_PROBE_DOMAIN') ?? DEFAULT_DNS_PROBE_DOMAIN;
   const dataDir = str('DATA_DIR') ?? './.data';
 
   if (errors.length > 0) throw new Error(errors.join('\n'));

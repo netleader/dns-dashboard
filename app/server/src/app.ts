@@ -2,7 +2,7 @@ import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Fastify, { type FastifyInstance } from 'fastify';
-import { type AppConfig, DEFAULT_DOCKER_HOST, DEFAULT_SESSION_DAYS, loadConfig } from './config.ts';
+import { type AppConfig, DEFAULT_DOCKER_HOST, DEFAULT_SESSION_DAYS, loadConfig, withDefaults } from './config.ts';
 import { ConfigStore, type StoredConfig } from './config-store.ts';
 import { DockerClient } from './docker.ts';
 import { History } from './db/history.ts';
@@ -91,14 +91,19 @@ export async function buildApp(opts: BuildAppOptions): Promise<BuiltApp> {
   const store = new ConfigStore(dataDir);
   let source: ConfigSource;
   let config: AppConfig;
+  /** What the configuration page shows and patches: the stored document (advanced options only when set). */
+  let shown: StoredConfig;
   try {
     const stored = store.get();
     if (stored) {
       source = 'store';
-      config = { ...stored, dataDir, port: portFrom(env) };
+      shown = stored;
+      config = { ...withDefaults(stored), dataDir, port: portFrom(env) };
     } else {
       source = 'environment';
       config = { ...loadConfig(env), dataDir };
+      const { dataDir: _dir, port: _port, ...fromEnv } = config;
+      shown = fromEnv;
     }
   } catch (err) {
     store.close();
@@ -233,8 +238,7 @@ export async function buildApp(opts: BuildAppOptions): Promise<BuiltApp> {
 
   registerConfigRoutes(app, {
     current: () => {
-      const { dataDir: _dir, port: _port, ...stored } = graph.config;
-      return { source, config: stored as StoredConfig };
+      return { source, config: shown };
     },
     busy: () =>
       graph.rollout.running || graph.poller.servers.some((s) => s.update?.state === 'running')
@@ -242,9 +246,10 @@ export async function buildApp(opts: BuildAppOptions): Promise<BuiltApp> {
         : undefined,
     apply: (next) => {
       // Build first: if that fails the old graph keeps running and nothing is saved.
-      const built = createGraph({ ...next, dataDir, port: graph.config.port });
+      const built = createGraph({ ...withDefaults(next), dataDir, port: graph.config.port });
       store.save(next);
       source = 'store';
+      shown = next;
       swapGraph(built);
     },
   });
