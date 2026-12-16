@@ -393,6 +393,12 @@ export interface Security {
   update(next: SignInSettings): void;
   /** Signs the requester in as `username` (sets the session cookie). Needs a sign-in method to be active. */
   startSession(req: FastifyRequest, reply: FastifyReply, username: string): void;
+  /** Seconds until the client address may try a credential check again, or 0 if it is not blocked. Shared with sign-in. */
+  retryAfter(ip: string): number;
+  /** Counts a failed credential check of the client address. */
+  fail(ip: string): void;
+  /** Clears the failures of the client address after a successful credential check. */
+  reset(ip: string): void;
 }
 
 /** The state that `update` swaps. */
@@ -600,5 +606,8 @@ export function registerSecurity(app: FastifyInstance, opts: SecurityOptions): S
       const { sessions, sessionDays } = active;
       if (sessions) setCookie(reply, req, sessions.create(username), sessionDays * 86_400);
     },
+    retryAfter: (ip) => throttle.retryAfter(ip),
+    fail: (ip) => throttle.fail(ip),
+    reset: (ip) => throttle.reset(ip),
   };
 }
