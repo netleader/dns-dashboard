@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { ADVANCED_DEFAULTS, DEFAULT_COLORS, isValidDockerHost } from '../config.ts';
 import { DockerClient } from '../docker.ts';
-import { errorMessage } from '../http.ts';
+import { HttpError, basicAuth, errorMessage, request } from '../http.ts';
 import { type ConfigProblem, type StoredConfig, nextServerId, validateConfig } from '../config-store.ts';
 
 const DOCKER_TEST_TIMEOUT_MS = 5_000;
@@ -14,6 +14,29 @@ interface Deps {
   apply: (config: StoredConfig) => void;
   /** A reason while the configuration must not be changed (update or rollout running). */
   busy: () => string | undefined;
+}
+
+/** Checks a connection with the given credentials; the answer never contains secrets. */
+async function checkConnection(kind: 'adguard' | 'sync', url: string, username: string | undefined, password: string | undefined) {
+  const path = kind === 'adguard' ? '/control/status' : '/api/v1/status';
+  try {
+    const body = await request<{ version?: unknown }>(`${url.replace(/\/+$/, '')}${path}`, {
+      headers: basicAuth(username, password),
+      timeoutMs: 10_000,
+    });
+    if (kind === 'adguard') {
+      if (!isObject(body) || typeof body.version !== 'string') return { ok: false, error: 'Not an AdGuard Home server' };
+      return { ok: true, version: body.version };
+    }
+    return { ok: true };
+  } catch (err) {
+    let error = 'The server could not be reached';
+    if (err instanceof HttpError) {
+      error = err.status === 401 || err.status === 403 ? 'Sign-in rejected: check username and password' : `The server answered with HTTP ${err.status}`;
+    } else if (err instanceof Error && err.name === 'TimeoutError') error = 'The server did not answer within 10 seconds';
+    else if (err instanceof SyntaxError) error = 'The server did not answer with the expected data';
+    return { ok: false, error };
+  }
 }
 
 type Obj = Record<string, unknown>;
@@ -125,6 +148,39 @@ export function mergePatch(current: StoredConfig, patch: unknown): { config: unk
 }
 
 export function registerConfigRoutes(app: FastifyInstance, d: Deps) {
+  /** Checks a connection without saving anything; the answer is `{ ok }` or `{ ok: false, error }`. */
+  app.post('/api/config/test', async (req, reply) => {
+    const b = isObject(req.body) ? req.body : {};
+    if (b.kind === 'docker') {
+      if (!isValidDockerHost(b.dockerHost)) {
+        return { ok: false, error: 'The Docker host must be unix:///path or tcp://host:port' };
+      }
+      try {
+        await new DockerClient(b.dockerHost as string).ping(DOCKER_TEST_TIMEOUT_MS);
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: errorMessage(err) || 'The Docker API did not answer' };
+      }
+    }
+    if (b.kind !== 'adguard' && b.kind !== 'sync') {
+      return reply.code(400).send({ errors: [{ path: 'kind', message: 'Unknown kind of connection check' }] });
+    }
+    if (typeof b.url !== 'string') return reply.code(400).send({ error: 'url is required' });
+    let protocol = '';
+    try {
+      protocol = new URL(b.url).protocol;
+    } catch {
+      // reported below
+    }
+    if (protocol !== 'http:' && protocol !== 'https:') return { ok: false, error: 'The URL must be a valid http: or https: URL' };
+    const username = typeof b.username === 'string' && b.username !== '' ? b.username : undefined;
+    let password = typeof b.password === 'string' && b.password !== '' ? b.password : undefined;
+    if (password === undefined && typeof b.serverId === 'string') {
+      password = d.current().config.servers.find((s) => s.id === b.serverId)?.password;
+    }
+    return checkConnection(b.kind, b.url, username, password);
+  });
+
   app.get('/api/config', async () => {
     const { source, config } = d.current();
     return publicConfig(source, config);
@@ -140,26 +196,11 @@ export function registerConfigRoutes(app: FastifyInstance, d: Deps) {
     try {
       d.apply(config as StoredConfig);
     } catch {
-      // The cause may mention configured values, so it is neither returned nor logged.
-      app.log.error('The configuration could not be applied; the previous configuration is still active');
+      // The cause may mention configured values, so it is not returned; only a fixed message is logged.
+      app.log.error('Applying the configuration failed; the previous configuration is still active');
       return reply.code(500).send({ error: 'The configuration could not be applied; the previous configuration is still active' });
     }
     const { source, config: applied } = d.current();
     return publicConfig(source, applied);
-  });
-
-  /** Checks a connection without saving anything; the answer is always 200 with `{ ok }` or `{ ok: false, error }`. */
-  app.post('/api/config/test', async (req, reply) => {
-    const body = isObject(req.body) ? req.body : {};
-    if (body.kind !== 'docker') return reply.code(400).send({ errors: [{ path: 'kind', message: 'Unknown kind of connection check' }] });
-    if (!isValidDockerHost(body.dockerHost)) {
-      return { ok: false, error: 'The Docker host must be unix:///path or tcp://host:port' };
-    }
-    try {
-      await new DockerClient(body.dockerHost as string).ping(DOCKER_TEST_TIMEOUT_MS);
-      return { ok: true };
-    } catch (err) {
-      return { ok: false, error: errorMessage(err) || 'The Docker API did not answer' };
-    }
   });
 }

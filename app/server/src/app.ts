@@ -250,6 +250,16 @@ export async function buildApp(opts: BuildAppOptions): Promise<BuiltApp> {
       store.save(next);
       source = 'store';
       shown = next;
+      // Removed servers lose their history: a later server may reuse the id.
+      const kept = new Set(next.servers.map((x) => x.id));
+      for (const old of graph.config.servers) {
+        if (kept.has(old.id)) continue;
+        try {
+          history.deleteServer(old.id);
+        } catch (err) {
+          console.error('deleting history failed:', errorMessage(err));
+        }
+      }
       swapGraph(built);
     },
   });

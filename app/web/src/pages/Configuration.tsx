@@ -1,6 +1,7 @@
 import { Card, Empty, cx } from '../components/ui';
 import { t } from '../lib/i18n';
 import { AdvancedConfig } from './ConfigurationAdvanced';
+import { ServersTab } from './configuration/ServersTab';
 
 /** Tabs of the configuration page; the forms follow in later tickets. */
 const CONFIG_TABS = [
@@ -34,9 +35,13 @@ export function ConfigurationPage({ route, go }: { route: string; go: (r: string
         ))}
       </div>
       <div role="tabpanel" id="config-panel" aria-labelledby={`config-tab-${active.id}`}>
-        <Card>
-          {active.id === 'advanced' ? <AdvancedConfig /> : <Empty>{t('config.placeholder')}</Empty>}
-        </Card>
+        {active.id === 'servers' ? (
+          <ServersTab />
+        ) : (
+          <Card>
+            {active.id === 'advanced' ? <AdvancedConfig /> : <Empty>{t('config.placeholder')}</Empty>}
+          </Card>
+        )}
       </div>
     </div>
   );

@@ -200,6 +200,13 @@ export class History implements MetaStore {
     this.db.exec('PRAGMA raw.incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA raw.wal_checkpoint(TRUNCATE);');
   }
 
+  /** Deletes everything recorded for a server (its id may be reused by a later server). */
+  deleteServer(server: string) {
+    this.db.prepare('DELETE FROM hourly_stats WHERE server = ?').run(server);
+    this.db.prepare('DELETE FROM rollup WHERE server = ?').run(server);
+    this.db.prepare('DELETE FROM raw.queries WHERE server = ?').run(server);
+  }
+
   /** Applies new retention periods without reopening the database. */
   setRetention(rawDays: number, hourlyDays: number) {
     this.rawDays = rawDays;
